@@ -1,0 +1,76 @@
+﻿<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Sam Arena - Vertical Slice</title>
+  </head>
+  <body>
+    <div id="app">
+      <canvas id="game-canvas"></canvas>
+
+      <div id="hud" class="hud hidden">
+        <div class="hud-top">
+          <div class="hud-block">
+            <div class="hud-label">HEALTH</div>
+            <div id="hud-hp" class="hud-value hp">100</div>
+            <div class="hp-bar"><div id="hud-hp-fill" class="hp-fill"></div></div>
+          </div>
+          <div class="hud-block center">
+            <div class="hud-label">WAVE</div>
+            <div id="hud-wave" class="hud-value">1</div>
+            <div class="hud-sub">SCORE <span id="hud-score">0</span></div>
+          </div>
+          <div class="hud-block right">
+            <div class="hud-label">WEAPON</div>
+            <div id="hud-weapon" class="hud-value weapon">RIFLE</div>
+            <div class="hud-sub">AMMO <span id="hud-ammo">∞</span></div>
+          </div>
+        </div>
+
+        <div id="crosshair" class="crosshair">
+          <span></span><span></span><span></span><span></span>
+        </div>
+        <div id="hitmarker" class="hitmarker hidden">
+          <span></span><span></span><span></span><span></span>
+        </div>
+
+        <div class="hud-bottom">
+          <div class="weapon-slots">
+            <div class="slot" data-slot="1"><span class="slot-key">1</span>RIFLE</div>
+            <div class="slot" data-slot="2"><span class="slot-key">2</span>SHOTGUN</div>
+            <div class="slot" data-slot="3"><span class="slot-key">3</span>CANNON</div>
+          </div>
+          <div id="pickup-toast" class="pickup-toast"></div>
+        </div>
+      </div>
+
+      <div id="overlay" class="overlay">
+        <div class="panel">
+          <p class="eyebrow">VERTICAL SLICE</p>
+          <h1>SAM ARENA</h1>
+          <p class="tagline">A bright desert arena shooter. Hold the line.</p>
+          <div class="controls">
+            <div><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> Move</div>
+            <div><kbd>Mouse</kbd> Aim &nbsp; <kbd>Click</kbd> Fire</div>
+            <div><kbd>Space</kbd> Jump &nbsp; <kbd>Shift</kbd> Sprint</div>
+            <div><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> Switch weapons</div>
+          </div>
+          <button id="start-btn" class="start-btn">CLICK TO FIGHT</button>
+          <p class="hint">Pointer lock required for mouse look. Press Esc to release.</p>
+        </div>
+      </div>
+
+      <div id="death-overlay" class="overlay death hidden">
+        <div class="panel">
+          <p class="eyebrow danger">YOU ARE DOWN</p>
+          <h1>WASTED</h1>
+          <p id="death-stats" class="tagline"></p>
+          <p class="hint">Restarting in <span id="restart-countdown">1.0</span>s...</p>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
