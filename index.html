@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Sam Arena - Vertical Slice</title>
+    <title>Sam Arena — Desert Campaign</title>
   </head>
   <body>
     <div id="app">
@@ -16,16 +16,20 @@
             <div class="hud-label">HEALTH</div>
             <div id="hud-hp" class="hud-value hp">100</div>
             <div class="hp-bar"><div id="hud-hp-fill" class="hp-fill"></div></div>
+            <div id="hud-chapter" class="hud-note">CH 1 · FIRST LIGHT</div>
+            <div id="hud-powerup" class="hud-note powerup"></div>
           </div>
           <div class="hud-block center">
             <div class="hud-label">WAVE</div>
             <div id="hud-wave" class="hud-value">1</div>
             <div class="hud-sub">SCORE <span id="hud-score">0</span></div>
+            <div id="hud-boss-phase" class="hud-note boss"></div>
           </div>
           <div class="hud-block right">
             <div class="hud-label">WEAPON</div>
             <div id="hud-weapon" class="hud-value weapon">RIFLE</div>
             <div class="hud-sub">AMMO <span id="hud-ammo">∞</span></div>
+            <div id="hud-skills" class="hud-note skills">DASH — · SWIFT — · AMMO — · BLAST — · VITAL —</div>
           </div>
         </div>
 
@@ -48,26 +52,87 @@
 
       <div id="overlay" class="overlay">
         <div class="panel">
-          <p class="eyebrow">VERTICAL SLICE</p>
+          <p class="eyebrow">13-CHAPTER CAMPAIGN</p>
           <h1>SAM ARENA</h1>
-          <p class="tagline">A bright desert arena shooter. Hold the line.</p>
+          <p class="tagline">Cross the dunes, break the dreadnought, unmake the Sun-Engine.</p>
           <div class="controls">
             <div><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> Move</div>
             <div><kbd>Mouse</kbd> Aim &nbsp; <kbd>Click</kbd> Fire</div>
             <div><kbd>Space</kbd> Jump &nbsp; <kbd>Shift</kbd> Sprint</div>
-            <div><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> Switch weapons</div>
+            <div><kbd>Q</kbd> Dash &nbsp; <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> Weapons</div>
           </div>
-          <button id="start-btn" class="start-btn">CLICK TO FIGHT</button>
+          <div class="menu-actions">
+            <button id="start-btn" class="start-btn">SOLO STORY</button>
+            <button id="lobby-btn" class="secondary-btn">CAMPAIGN LOBBY</button>
+          </div>
           <p class="hint">Pointer lock required for mouse look. Press Esc to release.</p>
         </div>
       </div>
 
+      <div id="lobby-overlay" class="overlay lobby hidden">
+        <div class="panel lobby-panel">
+          <p class="eyebrow">PREPARE YOUR RUN</p>
+          <h1>LOBBY</h1>
+          <div class="lobby-grid">
+            <label>CALLSIGN<input id="lobby-handle" maxlength="24" value="RANGER" autocomplete="off" /></label>
+            <label>REGION
+              <select id="lobby-region">
+                <option value="AP-South">AP-South</option>
+                <option value="US-East">US-East</option>
+                <option value="EU-West">EU-West</option>
+              </select>
+            </label>
+            <label>MODE
+              <select id="lobby-mode">
+                <option value="solo">Solo Story</option>
+                <option value="coop">Co-op Story</option>
+              </select>
+            </label>
+            <label>ROOM CODE<input id="lobby-code" maxlength="8" placeholder="CREATE" autocomplete="off" /></label>
+          </div>
+          <div class="lobby-actions">
+            <button id="lobby-create" class="start-btn compact">CREATE ROOM</button>
+            <button id="lobby-join" class="secondary-btn">JOIN ROOM</button>
+          </div>
+          <div id="lobby-room-info" class="room-info">No room connected</div>
+          <pre id="lobby-players" class="roster"></pre>
+          <div class="lobby-actions">
+            <button id="lobby-ready" class="secondary-btn">READY</button>
+            <button id="lobby-launch" class="start-btn compact">LAUNCH</button>
+            <button id="lobby-back" class="secondary-btn">BACK</button>
+          </div>
+          <p id="lobby-status" class="hint lobby-status">Create or join a room. Offline rooms fall back to Solo Story.</p>
+        </div>
+      </div>
+
       <div id="death-overlay" class="overlay death hidden">
-        <div class="panel">
+        <div class="panel result-panel">
           <p class="eyebrow danger">YOU ARE DOWN</p>
           <h1>WASTED</h1>
           <p id="death-stats" class="tagline"></p>
-          <p class="hint">Restarting in <span id="restart-countdown">1.0</span>s...</p>
+          <p class="hint">Recalculating rankings in <span id="restart-countdown">1.0</span>s...</p>
+          <button id="death-restart" class="start-btn compact">RESTART RUN</button>
+          <div class="rankings" aria-label="Game over rankings">
+            <div class="rank-col"><h3>SOLO · REGIONAL</h3><pre data-leaderboard="solo-regional">Loading…</pre></div>
+            <div class="rank-col"><h3>SOLO · WORLDWIDE</h3><pre data-leaderboard="solo-worldwide">Loading…</pre></div>
+            <div class="rank-col"><h3>TEAM · REGIONAL</h3><pre data-leaderboard="team-regional">Loading…</pre></div>
+            <div class="rank-col"><h3>TEAM · WORLDWIDE</h3><pre data-leaderboard="team-worldwide">Loading…</pre></div>
+          </div>
+        </div>
+      </div>
+
+      <div id="victory-overlay" class="overlay victory hidden">
+        <div class="panel result-panel">
+          <p class="eyebrow">SUN-ENGINE SILENCED</p>
+          <h1>VICTORY</h1>
+          <p id="victory-stats" class="tagline"></p>
+          <button id="victory-restart" class="start-btn compact">RUN IT AGAIN</button>
+          <div class="rankings" aria-label="Victory rankings">
+            <div class="rank-col"><h3>SOLO · REGIONAL</h3><pre data-leaderboard="solo-regional">Loading…</pre></div>
+            <div class="rank-col"><h3>SOLO · WORLDWIDE</h3><pre data-leaderboard="solo-worldwide">Loading…</pre></div>
+            <div class="rank-col"><h3>TEAM · REGIONAL</h3><pre data-leaderboard="team-regional">Loading…</pre></div>
+            <div class="rank-col"><h3>TEAM · WORLDWIDE</h3><pre data-leaderboard="team-worldwide">Loading…</pre></div>
+          </div>
         </div>
       </div>
     </div>

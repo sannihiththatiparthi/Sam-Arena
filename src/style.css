@@ -375,6 +375,150 @@ kbd {
   letter-spacing: 0.04em;
 }
 
+/* Campaign HUD notes */
+.hud-note {
+  margin-top: 7px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  color: #e7d5ad;
+  opacity: 0.92;
+  white-space: nowrap;
+}
+.hud-note.powerup { color: #ffe08a; text-shadow: 0 0 10px rgba(255, 180, 60, 0.8); }
+.hud-note.boss { color: #ff9a72; }
+.hud-note.skills { font-size: 10px; opacity: 0.85; }
+
+/* Menu + lobby buttons */
+.menu-actions,
+.lobby-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 14px;
+  margin: 14px 0 18px;
+}
+.start-btn.compact {
+  padding: 11px 22px;
+  font-size: 14px;
+  letter-spacing: 0.1em;
+  box-shadow: 0 4px 0 #b86210, 0 8px 18px rgba(0,0,0,0.35);
+}
+.secondary-btn {
+  display: inline-block;
+  padding: 11px 22px;
+  font-size: 14px;
+  font-weight: 900;
+  letter-spacing: 0.1em;
+  color: #ffe9bd;
+  background: rgba(255, 235, 190, 0.08);
+  border: 1px solid rgba(255, 220, 160, 0.4);
+  border-radius: 4px;
+  transition: background 0.12s ease, transform 0.06s ease;
+  pointer-events: auto;
+}
+.secondary-btn:hover { background: rgba(255, 200, 110, 0.18); }
+.secondary-btn:active { transform: translateY(2px); }
+.secondary-btn.ready {
+  color: #b8f09a;
+  border-color: rgba(150, 230, 120, 0.75);
+  background: rgba(90, 190, 70, 0.16);
+}
+
+/* Lobby */
+.overlay.lobby {
+  background: radial-gradient(ellipse at center, rgba(30, 40, 55, 0.35) 0%, rgba(12, 16, 26, 0.82) 70%, rgba(6, 8, 14, 0.94) 100%);
+}
+.lobby-panel { max-width: 760px; }
+.lobby-panel h1 { font-size: clamp(42px, 7vw, 66px); }
+.lobby-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 18px;
+  margin: 8px 0 18px;
+  text-align: left;
+}
+.lobby-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.2em;
+  color: #e7d5ad;
+}
+.lobby-grid input,
+.lobby-grid select {
+  width: 100%;
+  padding: 10px 12px;
+  font: inherit;
+  font-size: 15px;
+  letter-spacing: 0.08em;
+  color: #fff6df;
+  background: rgba(0, 0, 0, 0.38);
+  border: 1px solid rgba(255, 230, 180, 0.3);
+  border-radius: 3px;
+  outline: none;
+}
+.lobby-grid input:focus,
+.lobby-grid select:focus { border-color: #ffc86a; }
+.room-info {
+  padding: 10px;
+  margin-bottom: 10px;
+  font-size: 13px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  color: #ffdc96;
+  background: rgba(0, 0, 0, 0.3);
+  border: 1px solid rgba(255, 230, 180, 0.18);
+}
+.roster {
+  min-height: 68px;
+  max-height: 140px;
+  overflow: auto;
+  margin: 0 0 14px;
+  padding: 10px 14px;
+  text-align: left;
+  font: 12px/1.55 monospace;
+  color: #d9e8c0;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid rgba(255, 230, 180, 0.12);
+  white-space: pre-wrap;
+}
+.lobby-status { margin-top: 4px; color: #ffd99b; }
+
+/* Results + rankings */
+.overlay.victory {
+  background: radial-gradient(ellipse at center, rgba(80, 60, 20, 0.3) 0%, rgba(30, 24, 8, 0.82) 70%, rgba(12, 9, 4, 0.94) 100%);
+}
+.result-panel { max-width: 900px; }
+.rankings {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 18px;
+  text-align: left;
+}
+.rank-col {
+  padding: 10px;
+  background: rgba(0, 0, 0, 0.34);
+  border: 1px solid rgba(255, 230, 180, 0.16);
+  border-radius: 3px;
+}
+.rank-col h3 {
+  margin: 0 0 6px;
+  font-size: 10px;
+  letter-spacing: 0.16em;
+  color: #f2c46a;
+}
+.rank-col pre {
+  margin: 0;
+  min-height: 74px;
+  font: 11px/1.5 monospace;
+  white-space: pre-wrap;
+  color: #efe2c4;
+}
+
 @media (max-width: 700px) {
   .panel { padding: 28px 22px; }
   .controls { grid-template-columns: 1fr; gap: 8px; }
@@ -385,4 +529,8 @@ kbd {
   .hp-bar { width: 140px; }
   .weapon-slots { gap: 6px; }
   .slot { padding: 8px 10px; font-size: 11px; gap: 6px; }
+  .hud-note.skills, .hud-note.powerup { display: none; }
+  .lobby-grid, .rankings { grid-template-columns: 1fr 1fr; }
+  .rankings { grid-template-columns: 1fr 1fr; }
+  .result-panel { max-height: 92vh; overflow: auto; }
 }

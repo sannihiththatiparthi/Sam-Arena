@@ -32,7 +32,16 @@ export class Input {
   }
 
   requestLock(): void {
-    if (!this.pointerLocked) this.canvas.requestPointerLock();
+    if (this.pointerLocked) return;
+    try {
+      // Chrome returns a promise; automation/iframe contexts can reject it.
+      const result = this.canvas.requestPointerLock() as unknown as Promise<void> | void;
+      if (result && typeof (result as Promise<void>).catch === 'function') {
+        void (result as Promise<void>).catch(() => {});
+      }
+    } catch {
+      // Keyboard-only fallback keeps the game playable without pointer lock.
+    }
   }
 
   /** Clear held keys / mouse buttons, e.g. on death or restart. */

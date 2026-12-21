@@ -10,6 +10,7 @@ export interface WeaponState {
 
 export class WeaponSystem {
   readonly states: Record<WeaponId, WeaponState>;
+  readonly unlocked: Record<WeaponId, boolean> = { rifle: true, shotgun: false, cannon: false };
   current: WeaponId = 'rifle';
 
   // Viewmodel / effects
@@ -157,8 +158,17 @@ export class WeaponSystem {
     }
   }
 
+  /** Campaign weapon unlock. Calling again on an unlocked weapon tops up ammo. */
+  unlock(id: WeaponId): boolean {
+    if (this.unlocked[id]) return false;
+    this.unlocked[id] = true;
+    const state = this.states[id];
+    if (state.ammo === 0) state.ammo = Math.min(state.def.ammo, id === 'cannon' ? 4 : 12);
+    return true;
+  }
+
   switchTo(id: WeaponId): boolean {
-    if (id === this.current) return false;
+    if (!this.unlocked[id] || id === this.current) return false;
     this.current = id;
     this.buildModel(id);
     this.switchKick = 1;
@@ -200,7 +210,7 @@ export class WeaponSystem {
 
   addAmmo(id: WeaponId, amount: number): void {
     const s = this.states[id];
-    if (s.ammo < 0) return;
+    if (!this.unlocked[id] || s.ammo < 0) return;
     s.ammo = Math.min(s.def.ammo, s.ammo + amount);
   }
 
@@ -249,13 +259,17 @@ export class WeaponSystem {
   }
 
   reset(): void {
+    this.unlocked.rifle = true;
+    this.unlocked.shotgun = false;
+    this.unlocked.cannon = false;
     this.states.rifle.ammo = -1;
     this.states.rifle.cooldown = 0;
-    this.states.shotgun.ammo = 24;
+    this.states.shotgun.ammo = 0;
     this.states.shotgun.cooldown = 0;
-    this.states.cannon.ammo = 6;
+    this.states.cannon.ammo = 0;
     this.states.cannon.cooldown = 0;
-    this.switchTo('rifle');
+    this.current = 'rifle';
+    this.buildModel('rifle');
     this.recoil = 0;
     this.recoilVel = 0;
     this.muzzleTimer = 0;

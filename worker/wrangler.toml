@@ -1,6 +1,19 @@
-name = "sam-arena-api"
+﻿name = "sam-arena-api"
 main = "src/index.ts"
 compatibility_date = "2026-06-01"
 
+# Durable Object binding for room coordination.
+# script_name omitted intentionally: same-script binding is the most reliable option
+# for wrangler 3.99 local dev (`wrangler dev`). If you deploy this as a separate
+# script name, add script_name = "sam-arena-api".
+[[durable_objects.bindings]]
+name = "ARENA_ROOMS"
+class_name = "ArenaRoom"
+
+[[migrations]]
+tag = "v1"
+new_classes = ["ArenaRoom"]
+
 [vars]
-ALLOWED_ORIGIN = "http://localhost:5173"
+# Public read/write API; override with a comma-separated allowlist in production if desired.
+ALLOWED_ORIGIN = "*"
