@@ -1,12 +1,11 @@
 ﻿import { fetchLeaderboard, submitRun, type LeaderboardRun } from '../api/leaderboard';
 
 export class Game {
-  private readonly canvas: HTMLCanvasElement;
   private runSubmitted = false;
   private latestLeaderboard: LeaderboardRun[] = [];
 
   constructor(canvas: HTMLCanvasElement) {
-    this.canvas = canvas;
+    void canvas;
   }
 
   public resetRun(): void {
