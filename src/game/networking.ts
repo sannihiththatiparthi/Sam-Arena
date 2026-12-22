@@ -57,12 +57,31 @@ export class CoopClient {
   };
 
   private endpoint(): string {
-    const raw = (import.meta.env.VITE_ROOM_URL as string | undefined) ?? '';
-    if (raw) return raw.replace(/^http/, 'ws').replace(/\/$/, '') + '/ws';
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const api = (import.meta.env.VITE_API_URL as string | undefined) ?? '';
-    if (api) return api.replace(/^https?:/, proto).replace(/\/$/, '') + '/ws';
-    return `${proto}//${location.host}/ws`;
+    const wsEnv = ((import.meta.env.VITE_WS_URL as string | undefined) ?? '').trim();
+    const roomEnv = ((import.meta.env.VITE_ROOM_URL as string | undefined) ?? '').trim(); // legacy alias
+    const apiEnv = ((import.meta.env.VITE_API_URL as string | undefined) ?? '').trim();
+    const raw = wsEnv || roomEnv || apiEnv;
+    const isLocalHost = /^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(location.host);
+
+    const toWsBase = (value: string): string => {
+      const withProto = /^[a-z]+:/i.test(value)
+        ? value
+        : `${location.protocol === 'https:' ? 'https:' : 'http:'}//${value}`;
+      return withProto.replace(/^http/i, 'ws').replace(/\/$/, '');
+    };
+
+    if (raw) {
+      const base = toWsBase(raw);
+      return base.endsWith('/ws') ? base : `${base}/ws`;
+    }
+
+    // Only use same-origin on localhost (local dev). Deployed builds must target the Worker.
+    if (isLocalHost) {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      return `${proto}//${location.host}/ws`;
+    }
+
+    return 'wss://sam-arena-api.sannihiththatiparthi.workers.dev/ws';
   }
 
   connect(config: LobbyConfig): void {
