@@ -53,6 +53,24 @@ button {
   background: #cdbb8a;
 }
 
+/* Subtle post-processing overlays for the horror preset (readability toggle disables them). */
+.fx-vignette,
+.fx-bloom {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 5;
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+.fx-vignette {
+  background: radial-gradient(ellipse at center, rgba(0, 0, 0, 0) 42%, rgba(6, 4, 2, 0.72) 100%);
+}
+.fx-bloom {
+  background: radial-gradient(ellipse at center, rgba(255, 165, 85, 0.14) 0%, rgba(140, 180, 240, 0.06) 45%, rgba(0, 0, 0, 0) 75%);
+  mix-blend-mode: screen;
+}
+
 /* HUD */
 .hud {
   position: fixed;
@@ -387,6 +405,7 @@ kbd {
 }
 .hud-note.powerup { color: #ffe08a; text-shadow: 0 0 10px rgba(255, 180, 60, 0.8); }
 .hud-note.boss { color: #ff9a72; }
+.hud-note.director { color: #b8c9e0; }
 .hud-note.skills { font-size: 10px; opacity: 0.85; }
 
 /* Menu + lobby buttons */
@@ -533,4 +552,191 @@ kbd {
   .lobby-grid, .rankings { grid-template-columns: 1fr 1fr; }
   .rankings { grid-template-columns: 1fr 1fr; }
   .result-panel { max-height: 92vh; overflow: auto; }
+  .radio-box { left: 12px; right: 12px; bottom: 72px; }
+  .squad-panel { display: none; }
+  .boss-bar { top: 122px; }
 }
+
+/* Act-specific HUD accents (foundry cyan / horror crimson) */
+body[data-theme="foundry"] { --accent: #5ce6ff; --accent-hot: #4fb0ff; }
+body[data-theme="horror"] { --accent: #ff6a4a; --accent-hot: #d43a24; }
+
+/* Boss health + armor bar */
+.boss-bar {
+  position: absolute;
+  top: 132px;
+  left: 50%;
+  width: min(620px, 76vw);
+  transform: translateX(-50%);
+  padding: 8px 12px 10px;
+  background: rgba(20, 12, 8, 0.62);
+  border: 1px solid rgba(255, 140, 90, 0.45);
+  border-radius: 3px;
+  box-shadow: 0 6px 22px rgba(0, 0, 0, 0.45);
+}
+.boss-bar.hidden { display: none; }
+.boss-bar-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 900;
+  letter-spacing: 0.18em;
+  color: #ffd0a8;
+  margin-bottom: 6px;
+}
+.boss-bar-head #boss-meta { color: #9ed8ff; font-size: 11px; }
+.boss-track {
+  position: relative;
+  height: 12px;
+  background: rgba(0, 0, 0, 0.55);
+  border: 1px solid rgba(255, 190, 140, 0.3);
+  overflow: hidden;
+}
+.boss-hp-fill {
+  height: 100%;
+  width: 100%;
+  background: linear-gradient(90deg, #a82a18, #ff6a3a);
+  box-shadow: 0 0 12px rgba(255, 90, 50, 0.55);
+  transition: width 0.1s linear;
+}
+.boss-shield-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: 100%;
+  width: 0;
+  background: linear-gradient(90deg, rgba(90, 200, 255, 0.65), rgba(170, 235, 255, 0.9));
+  transition: width 0.1s linear;
+}
+
+/* Radio quips */
+.radio-box {
+  position: absolute;
+  left: 28px;
+  bottom: 86px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(560px, 60vw);
+  padding: 8px 12px;
+  background: rgba(18, 14, 10, 0.7);
+  border-left: 3px solid var(--accent);
+  border-radius: 2px;
+  font-size: 13px;
+  letter-spacing: 0.03em;
+  color: #fff0d2;
+  opacity: 0;
+  transform: translateY(6px);
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+.radio-box.show { opacity: 1; transform: translateY(0); }
+.radio-callsign {
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.16em;
+  color: var(--accent);
+  white-space: nowrap;
+}
+.radio-line { line-height: 1.35; }
+.radio-mute {
+  pointer-events: auto;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  color: #d8caa8;
+  border: 1px solid rgba(255, 230, 180, 0.28);
+  border-radius: 2px;
+  padding: 3px 6px;
+  margin-left: auto;
+  white-space: nowrap;
+}
+.radio-mute:hover { background: rgba(255, 230, 180, 0.12); }
+
+/* Co-op squad roster */
+.squad-panel {
+  position: absolute;
+  right: 28px;
+  top: 148px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 170px;
+  padding: 8px 10px;
+  background: rgba(18, 14, 10, 0.58);
+  border: 1px solid rgba(255, 230, 180, 0.18);
+  border-radius: 3px;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+}
+.squad-panel.hidden { display: none; }
+.squad-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  white-space: nowrap;
+}
+.squad-chip {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+  box-shadow: 0 0 6px currentColor;
+}
+.squad-hp { margin-left: auto; color: #cfe8c0; }
+.squad-row.downed { color: #ff8a72; font-weight: 900; }
+.squad-progress {
+  height: 3px;
+  background: rgba(255, 255, 255, 0.15);
+  margin-top: 3px;
+}
+.squad-progress > div {
+  height: 100%;
+  background: #7dd46c;
+}
+
+/* Audio sliders in the main menu */
+.audio-controls {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 10px 18px;
+  margin: 6px 0 16px;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.16em;
+  color: #e7d5ad;
+}
+.audio-controls label { display: flex; align-items: center; gap: 8px; }
+.audio-controls input[type="range"] {
+  width: 90px;
+  accent-color: var(--accent);
+  pointer-events: auto;
+}
+.secondary-btn.compact { padding: 7px 12px; font-size: 11px; }
+
+/* Run breakdown in result screens */
+.run-summary {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px 14px;
+  margin: 0 0 18px;
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  color: #ffe6b8;
+}
+.run-summary span {
+  padding: 5px 9px;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid rgba(255, 230, 180, 0.18);
+  border-radius: 2px;
+}
+.hud-sub .reload { font-size: 11px; color: #ffb34d; letter-spacing: 0.08em; }
+
+/* Lobby squad identity rows */
+.room-info .squad-chip { display: inline-block; vertical-align: middle; margin-right: 6px; }
+.lobby-player { display: flex; align-items: center; gap: 10px; }
+.lobby-player .squad-chip { flex: none; }
+.lobby-role { min-width: 42px; color: #ffdc96; font-weight: 900; }

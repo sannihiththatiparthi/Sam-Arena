@@ -10,6 +10,17 @@ export interface WaveInfo {
   title: string;
   boss?: EnemyKind;
   bossPhase: number;
+  director: DirectorReport;
+}
+
+export interface DirectorReport {
+  intensity: number;
+  pressure: 'calm' | 'adaptive' | 'surge' | 'relief';
+  hazards: string[];
+  rushRatio: number;
+  accuracy: number;
+  ttk: number;
+  damageTaken: number;
 }
 
 export class WaveManager {
@@ -19,10 +30,16 @@ export class WaveManager {
   private spawning = false;
   private spawnQueue: EnemyKind[] = [];
   private spawnTimer = 0;
+  private pendingBoss: EnemyKind | null = null;
   private intermission = 1.2;
   private onWaveStart?: (info: WaveInfo) => void;
   private onBossSpawn?: (kind: EnemyKind) => void;
   private enemies: EnemyManager;
+  private director: DirectorReport = {
+    intensity: 0, pressure: 'calm', hazards: [], rushRatio: 0.5, accuracy: 0, ttk: 0, damageTaken: 0,
+  };
+  private hazardTimer = 0;
+  private hazardDamage = 9;
 
   constructor(enemies: EnemyManager) {
     this.enemies = enemies;
@@ -34,112 +51,139 @@ export class WaveManager {
     this.phase = 1;
     this.spawning = false;
     this.spawnQueue = [];
+    this.pendingBoss = null;
     this.spawnTimer = 0;
     this.intermission = 1.0;
+    this.hazardTimer = 4;
   }
 
-  setWaveStartCallback(cb: (info: WaveInfo) => void): void {
-    this.onWaveStart = cb;
+  setWaveStartCallback(cb: (info: WaveInfo) => void): void { this.onWaveStart = cb; }
+  setBossSpawnCallback(cb: (kind: EnemyKind) => void): void { this.onBossSpawn = cb; }
+  setDirectorReport(report: DirectorReport): void { this.director = report; }
+
+  get isSpawning(): boolean { return this.spawning; }
+  get report(): DirectorReport { return this.director; }
+
+  /** Called by Game during playing; applies adaptive hazards with cooldown + hysteresis. */
+  update(dt: number, playerPos: { x: number; z: number }, onHazard: (kind: string, damage: number) => void): void {
+    if (this.hazardTimer > 0) this.hazardTimer -= dt;
+    if (this.hazardTimer > 0) return;
+    const hazard = this.director.hazards[0];
+    if (!hazard) { this.hazardTimer = 4; return; }
+    if (hazard === 'sand_vortex') {
+      onHazard('sand_vortex', this.hazardDamage);
+      this.hazardTimer = 6.5;
+    } else if (hazard === 'pulse_beacon') {
+      onHazard('pulse_beacon', this.hazardDamage + 3);
+      this.hazardTimer = 7.5;
+    } else if (hazard === 'ember_rain') {
+      onHazard('ember_rain', this.hazardDamage + 2);
+      this.hazardTimer = 5.5;
+    } else {
+      this.hazardTimer = 6;
+    }
+    void playerPos;
   }
 
-  setBossSpawnCallback(cb: (kind: EnemyKind) => void): void {
-    this.onBossSpawn = cb;
-  }
-
-  setPhase(phase: number): void {
-    this.phase = clamp(Math.floor(phase), 1, 3);
-  }
-
-  get chapterDef() {
-    return CHAPTERS[clamp(this.chapter - 1, 0, CHAPTERS.length - 1)];
-  }
-
-  get totalWaves(): number {
-    return CHAPTERS.reduce((sum, c) => sum + c.waves, 0);
-  }
-
-  update(dt: number, playerPos: THREE.Vector3): void {
+  updateWaves(dt: number, playerPos: { x: number; z: number }): void {
     if (this.spawning) {
       this.spawnTimer -= dt;
-      let budget = 3;
-      while (this.spawnTimer <= 0 && this.spawnQueue.length > 0 && budget-- > 0) {
+      if (this.spawnTimer <= 0 && this.spawnQueue.length > 0) {
         const kind = this.spawnQueue.shift()!;
-        const pos = this.pickSpawnPoint(playerPos);
-        this.enemies.spawn(kind, pos.x, pos.z, this.phase > 1 && Math.random() < 0.3);
-        this.spawnTimer += Math.max(0.12, 0.42 - this.phase * 0.08);
+        this.spawnEnemy(kind, playerPos);
+        if (kind === this.pendingBoss) {
+          this.pendingBoss = null;
+          this.onBossSpawn?.(kind);
+        }
+        this.spawnTimer = Math.max(0.22, 0.72 - this.director.intensity * 0.28);
       }
       if (this.spawnQueue.length === 0) this.spawning = false;
       return;
     }
-
-    if (this.enemies.countAlive() === 0) {
-      this.intermission -= dt;
-      if (this.intermission <= 0) this.startNextWave();
-    }
+    if (this.enemies.aliveCount > 0) return;
+    this.intermission -= dt;
+    if (this.intermission > 0) return;
+    this.startNextWave();
   }
 
   private startNextWave(): void {
     this.wave += 1;
-    let seen = 0;
-    let chapterIndex = 0;
-    for (let i = 0; i < CHAPTERS.length; i++) {
-      seen += CHAPTERS[i].waves;
-      if (this.wave <= seen) { chapterIndex = i; break; }
-      chapterIndex = i;
+    const totalWaves = CHAPTERS.reduce((n, c) => n + c.waves + (c.boss ? 1 : 0), 0);
+    let acc = 0;
+    let chapterDef = CHAPTERS[CHAPTERS.length - 1];
+    let isBoss = false;
+    let inChapterWave = 1;
+    for (const c of CHAPTERS) {
+      const len = c.waves + (c.boss ? 1 : 0);
+      if (this.wave <= acc + len) {
+        chapterDef = c;
+        inChapterWave = this.wave - acc;
+        isBoss = !!c.boss && inChapterWave > c.waves;
+        break;
+      }
+      acc += len;
     }
-    this.chapter = chapterIndex + 1;
-    const def = CHAPTERS[chapterIndex];
-    const chapterWave = this.wave - seen + def.waves;
-    const boss = chapterWave === def.waves ? def.boss : undefined;
+    this.chapter = chapterDef.id;
 
-    this.spawnQueue = boss ? [boss] : this.buildWave(def.roster, chapterWave);
-    this.spawning = true;
-    this.spawnTimer = 0.15;
-    this.intermission = 2.0;
-    if (boss) this.onBossSpawn?.(boss);
-    this.onWaveStart?.({
+    const bossKind = isBoss ? chapterDef.boss : undefined;
+    const info: WaveInfo = {
       wave: this.wave,
       chapter: this.chapter,
-      totalWaves: this.totalWaves,
-      title: def.title,
-      boss,
-      bossPhase: boss ? 1 : 0,
-    });
+      totalWaves,
+      title: chapterDef.title,
+      boss: bossKind,
+      bossPhase: 0,
+      director: this.director,
+    };
+    this.onWaveStart?.(info);
+
+    this.spawnQueue = [];
+    this.pendingBoss = bossKind ?? null;
+    if (bossKind) {
+      this.spawnQueue.push(...this.adaptiveRoster(chapterDef.roster, chapterDef.id, inChapterWave));
+      this.spawnQueue.push(bossKind);
+    } else {
+      const count = Math.min(14, 3 + Math.floor(this.wave * 0.55) + Math.round(this.director.intensity * 2.5));
+      const roster = this.adaptiveRoster(chapterDef.roster, chapterDef.id, inChapterWave);
+      for (let i = 0; i < count; i++) this.spawnQueue.push(roster[i % roster.length]);
+    }
+
+    this.spawning = true;
+    this.spawnTimer = 0.2;
+    this.intermission = Math.max(1.0, 2.1 - this.director.intensity * 0.8);
   }
 
-  private buildWave(roster: EnemyKind[], chapterWave: number): EnemyKind[] {
-    const list: EnemyKind[] = [];
-    const count = Math.min(34, 5 + this.chapter + chapterWave * 2 + this.phase);
-    for (let i = 0; i < count; i++) {
-      const tierBias = Math.min(roster.length - 1, Math.floor(i / Math.max(2, count / roster.length)) + (this.phase - 1));
-      list.push(roster[clamp(tierBias, 0, roster.length - 1)]);
+  /** Director changes composition: aggressive play -> flankers/kamikaze; cautious play -> ranged/artillery. */
+  private adaptiveRoster(base: EnemyKind[], chapter: number, waveInChapter: number): EnemyKind[] {
+    const list = [...base];
+    const rep = this.director;
+    if (rep.intensity > 0.55 && rep.rushRatio > 0.62) {
+      if (chapter >= 2) list.push('dune_bomber');
+      if (chapter >= 4) list.push('sun_stalker');
+      if (chapter >= 7) list.push('mirage_striker');
+    } else if (rep.intensity < 0.35 || rep.rushRatio < 0.35) {
+      if (chapter >= 3) list.push('tomb_spitter');
+      if (chapter >= 9) list.push('pyre_mortar');
     }
-    for (let i = list.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [list[i], list[j]] = [list[j], list[i]];
+    if (rep.damageTaken > 55 && rep.intensity > 0.6 && waveInChapter % 2 === 0) {
+      // Relief wave: trim one high-threat slot by biasing toward base early units.
+      return list.slice(0, Math.max(1, list.length - 1));
     }
     return list;
   }
 
-  private pickSpawnPoint(playerPos: THREE.Vector3): { x: number; z: number } {
-    const limit = ARENA_HALF - 4;
+  private spawnEnemy(kind: EnemyKind, playerPos: { x: number; z: number }): void {
+    const minR = 18;
+    const maxR = ARENA_HALF - 8;
+    let x = 0;
+    let z = 0;
     for (let i = 0; i < 30; i++) {
-      const edge = Math.floor(Math.random() * 4);
-      let x = 0;
-      let z = 0;
-      if (edge === 0) { x = randRange(-limit, limit); z = -limit; }
-      else if (edge === 1) { x = randRange(-limit, limit); z = limit; }
-      else if (edge === 2) { x = -limit; z = randRange(-limit, limit); }
-      else { x = limit; z = randRange(-limit, limit); }
-      x = clamp(x + randRange(-4, 4), -limit, limit);
-      z = clamp(z + randRange(-4, 4), -limit, limit);
-      const dx = x - playerPos.x;
-      const dz = z - playerPos.z;
-      if (dx * dx + dz * dz > 18 * 18) return { x, z };
+      const a = Math.random() * Math.PI * 2;
+      const r = randRange(minR, maxR);
+      x = clamp(playerPos.x + Math.cos(a) * r, -ARENA_HALF + 5, ARENA_HALF - 5);
+      z = clamp(playerPos.z + Math.sin(a) * r, -ARENA_HALF + 5, ARENA_HALF - 5);
+      if (Math.hypot(x - playerPos.x, z - playerPos.z) >= minR * 0.8) break;
     }
-    return {
-      x: clamp(-playerPos.x * 0.8, -limit, limit),
-      z: clamp(-playerPos.z * 0.8, -limit, limit),
-    };
+    this.enemies.spawn(kind, new THREE.Vector3(x, 0, z));
   }
 }

@@ -4,11 +4,13 @@
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Sam Arena — Desert Campaign</title>
+    <title>Sam Arena — Vanguard Campaign</title>
   </head>
   <body>
     <div id="app">
       <canvas id="game-canvas"></canvas>
+      <div id="fx-bloom" class="fx-bloom"></div>
+      <div id="fx-vignette" class="fx-vignette"></div>
 
       <div id="hud" class="hud hidden">
         <div class="hud-top">
@@ -24,13 +26,33 @@
             <div id="hud-wave" class="hud-value">1</div>
             <div class="hud-sub">SCORE <span id="hud-score">0</span></div>
             <div id="hud-boss-phase" class="hud-note boss"></div>
+            <div id="hud-director" class="hud-note director"></div>
           </div>
           <div class="hud-block right">
             <div class="hud-label">WEAPON</div>
-            <div id="hud-weapon" class="hud-value weapon">RIFLE</div>
-            <div class="hud-sub">AMMO <span id="hud-ammo">∞</span></div>
+            <div id="hud-weapon" class="hud-value weapon">CARBINE</div>
+            <div class="hud-sub">AMMO <span id="hud-ammo">∞</span> <span id="hud-reload" class="reload"></span></div>
             <div id="hud-skills" class="hud-note skills">DASH — · SWIFT — · AMMO — · BLAST — · VITAL —</div>
           </div>
+        </div>
+
+        <div id="hud-boss-bar" class="boss-bar hidden">
+          <div class="boss-bar-head">
+            <span id="boss-name">BOSS</span>
+            <span id="boss-meta"></span>
+          </div>
+          <div class="boss-track">
+            <div id="boss-hp-fill" class="boss-hp-fill"></div>
+            <div id="boss-shield-fill" class="boss-shield-fill"></div>
+          </div>
+        </div>
+
+        <div id="hud-squad" class="squad-panel hidden"></div>
+
+        <div id="hud-radio" class="radio-box">
+          <span id="radio-callsign" class="radio-callsign">RADIO</span>
+          <span id="radio-line" class="radio-line"></span>
+          <button id="radio-mute-btn" class="radio-mute" title="Toggle radio quips (V)">RADIO: ON</button>
         </div>
 
         <div id="crosshair" class="crosshair">
@@ -42,9 +64,11 @@
 
         <div class="hud-bottom">
           <div class="weapon-slots">
-            <div class="slot" data-slot="1"><span class="slot-key">1</span>RIFLE</div>
+            <div class="slot" data-slot="1"><span class="slot-key">1</span>CARBINE</div>
             <div class="slot" data-slot="2"><span class="slot-key">2</span>SHOTGUN</div>
-            <div class="slot" data-slot="3"><span class="slot-key">3</span>CANNON</div>
+            <div class="slot" data-slot="3"><span class="slot-key">3</span>PLASMA</div>
+            <div class="slot" data-slot="4"><span class="slot-key">4</span>RAIL</div>
+            <div class="slot" data-slot="5"><span class="slot-key">5</span>LAUNCHER</div>
           </div>
           <div id="pickup-toast" class="pickup-toast"></div>
         </div>
@@ -52,18 +76,26 @@
 
       <div id="overlay" class="overlay">
         <div class="panel">
-          <p class="eyebrow">13-CHAPTER CAMPAIGN</p>
+          <p class="eyebrow">13-CHAPTER VANGUARD CAMPAIGN</p>
           <h1>SAM ARENA</h1>
-          <p class="tagline">Cross the dunes, break the dreadnought, unmake the Sun-Engine.</p>
+          <p class="tagline">Three acts, five guns, one very loud opinion about monsters.</p>
           <div class="controls">
-            <div><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> Move</div>
-            <div><kbd>Mouse</kbd> Aim &nbsp; <kbd>Click</kbd> Fire</div>
-            <div><kbd>Space</kbd> Jump &nbsp; <kbd>Shift</kbd> Sprint</div>
-            <div><kbd>Q</kbd> Dash &nbsp; <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> Weapons</div>
+            <div><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> Move &nbsp; <kbd>Space</kbd> Jump</div>
+            <div><kbd>Mouse</kbd> Aim &nbsp; <kbd>Click</kbd> Fire &nbsp; <kbd>RMB</kbd>/<kbd>E</kbd> Alt-Fire</div>
+            <div><kbd>Shift</kbd> Sprint &nbsp; <kbd>Q</kbd> Dash &nbsp; <kbd>1</kbd>–<kbd>5</kbd> Weapons</div>
+            <div><kbd>F</kbd> Revive &nbsp; <kbd>R</kbd> Readability &nbsp; <kbd>V</kbd> Radio &nbsp; <kbd>F3</kbd> FPS</div>
           </div>
           <div class="menu-actions">
             <button id="start-btn" class="start-btn">SOLO STORY</button>
             <button id="lobby-btn" class="secondary-btn">CAMPAIGN LOBBY</button>
+            <button id="preset-btn" class="secondary-btn">ACT 1: DESERT RUINS</button>
+            <button id="readability-btn" class="secondary-btn">READABILITY: ON</button>
+          </div>
+          <div class="audio-controls">
+            <label>MASTER <input id="vol-master" type="range" min="0" max="100" value="55" /></label>
+            <label>SFX <input id="vol-sfx" type="range" min="0" max="100" value="85" /></label>
+            <label>MUSIC <input id="vol-music" type="range" min="0" max="100" value="42" /></label>
+            <button id="audio-mute-btn" class="secondary-btn compact">AUDIO: ON</button>
           </div>
           <p class="hint">Pointer lock required for mouse look. Press Esc to release.</p>
         </div>
@@ -89,13 +121,21 @@
               </select>
             </label>
             <label>ROOM CODE<input id="lobby-code" maxlength="8" placeholder="CREATE" autocomplete="off" /></label>
+            <label>THEME
+              <select id="lobby-preset">
+                <option value="desert">Act I · Desert Ruins</option>
+                <option value="foundry">Act II · Foundry Dock</option>
+                <option value="horror">Act III · Horror Sanctum</option>
+              </select>
+            </label>
           </div>
           <div class="lobby-actions">
             <button id="lobby-create" class="start-btn compact">CREATE ROOM</button>
             <button id="lobby-join" class="secondary-btn">JOIN ROOM</button>
           </div>
+          <div id="lobby-loadout" class="room-info">CALLSIGN RANGER · ARMOR CYAN · 5-WEAPON ARSENAL</div>
           <div id="lobby-room-info" class="room-info">No room connected</div>
-          <pre id="lobby-players" class="roster"></pre>
+          <div id="lobby-players" class="roster"></div>
           <div class="lobby-actions">
             <button id="lobby-ready" class="secondary-btn">READY</button>
             <button id="lobby-launch" class="start-btn compact">LAUNCH</button>
@@ -110,6 +150,7 @@
           <p class="eyebrow danger">YOU ARE DOWN</p>
           <h1>WASTED</h1>
           <p id="death-stats" class="tagline"></p>
+          <div id="death-summary" class="run-summary"></div>
           <p class="hint">Recalculating rankings in <span id="restart-countdown">1.0</span>s...</p>
           <button id="death-restart" class="start-btn compact">RESTART RUN</button>
           <div class="rankings" aria-label="Game over rankings">
@@ -126,6 +167,7 @@
           <p class="eyebrow">SUN-ENGINE SILENCED</p>
           <h1>VICTORY</h1>
           <p id="victory-stats" class="tagline"></p>
+          <div id="victory-summary" class="run-summary"></div>
           <button id="victory-restart" class="start-btn compact">RUN IT AGAIN</button>
           <div class="rankings" aria-label="Victory rankings">
             <div class="rank-col"><h3>SOLO · REGIONAL</h3><pre data-leaderboard="solo-regional">Loading…</pre></div>

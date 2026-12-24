@@ -12,7 +12,7 @@ class_name = "ArenaRoom"
 
 [[migrations]]
 tag = "v1"
-new_classes = ["ArenaRoom"]
+new_sqlite_classes = ["ArenaRoom"]
 
 [vars]
 # Public read/write API; override with a comma-separated allowlist in production if desired.

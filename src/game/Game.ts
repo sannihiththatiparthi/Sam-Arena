@@ -3,25 +3,29 @@ import {
   fetchLeaderboard,
   submitRun,
   type GameMode as LeaderboardMode,
+  type RunMetadata,
   type LeaderboardScope,
   type RegionCode,
 } from '../api/leaderboard.ts';
-import { AudioManager } from './audio.ts';
+import { AudioManager, type MusicMode } from './audio.ts';
 import { Effects } from './effects.ts';
-import { EnemyManager } from './enemies.ts';
+import { EnemyManager, type BossKill, type DamageInfo, type EnemyCue } from './enemies.ts';
 import { GhostManager } from './ghosts.ts';
 import { HUD } from './hud.ts';
 import { Input } from './input.ts';
 import { Lobby } from './lobby.ts';
-import { CoopClient, type LobbyConfig, type RoomState } from './networking.ts';
+import { CoopClient, type LobbyConfig, type RoomEvent, type RoomState } from './networking.ts';
 import { PickupManager } from './pickups.ts';
+import { QuipEngine, squadCallsign } from './quips.ts';
+import { SquadManager, accentForHandle, type ReviveStatus } from './squad.ts';
+import { RunStats } from './stats.ts';
+import { AdaptiveDirector, type DirectorOutput } from './director.ts';
 import {
   CHAPTERS,
   ENEMY_DEFS,
   grantSkill,
   loadSkills,
   rewardsForChapter,
-  type EnemyKind,
   type SkillId,
 } from './campaign.ts';
 import {
@@ -34,16 +38,19 @@ import {
   SPRINT_SPEED,
   WALK_SPEED,
   WEAPONS,
+  WEAPON_ORDER,
   type WeaponId,
 } from './types.ts';
 import type { WaveInfo } from './waves.ts';
-import { WeaponSystem } from './weapons.ts';
+import { WeaponSystem, type FireResult } from './weapons.ts';
 import { WaveManager } from './waves.ts';
-import { World } from './world.ts';
+import { World, resolveMapConfig, type DestructionEvent } from './world.ts';
+import { THEME_ORDER, THEMES, resolveTheme, themeForChapter, type VisualPreset } from './theme.ts';
 
 interface ShotResult {
   hit: boolean;
   kill: boolean;
+  crit: boolean;
 }
 
 export class Game {
@@ -59,6 +66,18 @@ export class Game {
   private lobby: Lobby;
   private coop = new CoopClient();
   private ghosts: GhostManager;
+  private director = new AdaptiveDirector();
+  private directorReport: DirectorOutput = this.director.evaluate();
+  private stats = new RunStats();
+  private quips = new QuipEngine();
+  private squad = new SquadManager();
+  private accent = 0x4fd6ff;
+  private audioStarted = false;
+  private lastMusicMode = '';
+  private lowHpQuipActive = false;
+  private reviveStatus: ReviveStatus | null = null;
+  private manualPreset = false;
+  private altActive = false;
 
   private state: 'menu' | 'playing' | 'paused' | 'dead' | 'victory' = 'menu';
   private accumulator = 0;
@@ -90,7 +109,6 @@ export class Game {
   private readonly muzzleOffset = new THREE.Vector3();
   private readonly tracerStart = new THREE.Vector3();
   private readonly tracerEnd = new THREE.Vector3();
-  private readonly knockDir = new THREE.Vector3();
   private readonly hitNormal = new THREE.Vector3();
   private readonly hitPoint = new THREE.Vector3();
   private readonly upNormal = new THREE.Vector3(0, 1, 0);
@@ -110,9 +128,14 @@ export class Game {
   private matchMode: LeaderboardMode = 'solo';
   private lobbyConfig: LobbyConfig | null = null;
   private readonly rewardedChapters = new Set<number>();
+  private preset: VisualPreset = resolveTheme(localStorage.getItem('sam-arena-preset'));
+  private readability = true;
+  private overchargeTimer = 0;
+  private readonly pendingExplosions: Array<{ x: number; z: number; depth: number }> = [];
 
   constructor(canvas: HTMLCanvasElement) {
-    this.world = new World(canvas);
+    this.world = new World(canvas, resolveMapConfig(1337, this.preset));
+    this.world.setReadability(this.readability);
     this.audio = new AudioManager();
     this.input = new Input(canvas, (locked) => this.onPointerLockChange(locked));
     this.hud = new HUD();
@@ -129,43 +152,34 @@ export class Game {
       onBack: () => this.returnToMenu(),
     });
 
+    const handle = localStorage.getItem('sam-arena-handle') ?? 'RANGER';
+    this.accent = accentForHandle(handle);
+    this.quips.callsign = squadCallsign(handle);
+    this.quips.onRadioCue = () => this.audio.playRadio();
+    this.quips.onQuip = (line, callsign) => this.hud.showQuip(line, callsign);
+
     this.hud.bindStart(() => this.beginSoloStory());
     this.hud.bindLobby(() => {
-      this.audio.ensure();
+      this.ensureAudio();
       this.lobby.show();
     });
     this.hud.bindDeathRestart(() => this.restartRun());
     this.hud.bindVictoryRestart(() => this.restartRun());
-
-    this.waves.setWaveStartCallback((info: WaveInfo) => {
-      this.waveInfo = info;
-      this.hud.setWave(info.wave);
-      this.hud.setChapter(info.chapter, info.title);
-      this.audio.playWave();
-      this.hud.showPickup(info.boss ? `BOSS: ${ENEMY_DEFS[info.boss].name}` : `CH ${info.chapter} · WAVE ${info.wave}`);
-      if (!info.boss) {
-        this.lastBossPhase = 0;
-        this.hud.setBossPhase(0);
-        if (this.campaignMode === 'coop') this.coop.setPhase('playing', 0);
-      }
-      this.applyChapterRewards(info.chapter);
+    this.hud.bindRadioMute(() => {
+      this.hud.setRadioMuted(this.quips.toggleMute());
     });
-    this.waves.setBossSpawnCallback((kind) => {
-      this.lastBossPhase = 1;
-      this.hud.setBossPhase(1);
-      this.coop.setPhase('boss', 1);
-      this.hud.showPickup(`${ENEMY_DEFS[kind].name} AWAKENS`);
+    this.hud.bindAudioChange((levels) => {
+      this.audio.setVolumes(levels.master, levels.sfx, levels.music);
+      this.audio.setMuted(levels.muted);
     });
+    this.bindThemeButtons();
 
-    this.enemies.onBossKill = (kill) => this.onBossKilled(kill);
-    this.enemies.onBossPhaseChange = (phase) => {
-      this.lastBossPhase = phase;
-      this.hud.setBossPhase(phase);
-      this.coop.setPhase('boss', phase);
-    };
+    this.bindWaveCallbacks();
+    this.bindEnemyCues();
 
     this.coop.onState = (state) => this.onRoomState(state);
     this.coop.onStatus = (status, message) => this.onRoomStatus(status, message);
+    this.coop.onEvent = (event) => this.onRoomEvent(event);
 
     // Click on the canvas also acquires pointer lock / starts the game
     canvas.addEventListener('click', () => {
@@ -174,7 +188,7 @@ export class Game {
         return;
       }
       if (!this.input.pointerLocked && this.state !== 'dead') {
-        this.audio.ensure();
+        this.ensureAudio();
         this.input.requestLock();
         if (this.state === 'menu') this.beginSoloStory();
         else if (this.state === 'paused') {
@@ -184,7 +198,7 @@ export class Game {
       }
     });
 
-    // Optional FPS counter (toggle with F3).
+    // Optional FPS counter (toggle with F3); readability toggle with R.
     window.addEventListener('keydown', (e) => {
       if (e.code === 'F3') {
         e.preventDefault();
@@ -192,8 +206,15 @@ export class Game {
         this.ensureFpsEl();
         if (this.fpsEl) this.fpsEl.style.display = this.showFps ? 'block' : 'none';
       }
+      if (e.code === 'KeyR' && (this.state === 'playing' || this.state === 'paused')) {
+        this.setReadability(!this.readability);
+      }
+      if (e.code === 'KeyV' && this.state === 'playing') {
+        this.hud.setRadioMuted(this.quips.toggleMute());
+      }
     });
 
+    this.syncTheme();
     this.syncHud();
     this.hud.showMenu();
     this.applyCameraTransform();
@@ -201,9 +222,156 @@ export class Game {
     requestAnimationFrame((t) => this.loop(t));
   }
 
+  private ensureAudio(): void {
+    this.audio.ensure();
+    this.audioStarted = true;
+    this.updateMusic();
+  }
+
+  private updateMusic(): void {
+    if (!this.audioStarted) return;
+    let mode: MusicMode = 'lobby';
+    if (this.state === 'playing') {
+      if (this.enemies.bossStatus || this.lastBossPhase > 0) mode = 'boss';
+      else if (this.directorReport.pressure === 'surge' || this.directorReport.intensity > 0.72) mode = 'surge';
+      else mode = 'wave';
+    }
+    if (mode === this.lastMusicMode) return;
+    this.lastMusicMode = mode;
+    this.audio.startMusic(mode);
+  }
+
+  private syncTheme(): void {
+    document.body.dataset.theme = this.preset;
+    document.title = THEMES[this.preset].title;
+    const presetBtn = document.getElementById('preset-btn');
+    if (presetBtn) presetBtn.textContent = `ACT ${THEMES[this.preset].act}: ${THEMES[this.preset].label}`;
+  }
+
+  private bindThemeButtons(): void {
+    const presetBtn = document.getElementById('preset-btn');
+    const readabilityBtn = document.getElementById('readability-btn');
+    const sync = () => {
+      if (readabilityBtn) readabilityBtn.textContent = `READABILITY: ${this.readability ? 'ON' : 'OFF'}`;
+    };
+    presetBtn?.addEventListener('click', () => {
+      const idx = THEME_ORDER.indexOf(this.preset);
+      this.setPreset(THEME_ORDER[(idx + 1) % THEME_ORDER.length], true);
+      sync();
+    });
+    readabilityBtn?.addEventListener('click', () => { this.setReadability(!this.readability); sync(); });
+    sync();
+  }
+
+  private setPreset(preset: VisualPreset, manual = true): void {
+    const next = resolveTheme(preset);
+    if (manual) this.manualPreset = true;
+    if (this.preset === next && this.world.map.preset === next) return;
+    this.preset = next;
+    localStorage.setItem('sam-arena-preset', next);
+    this.world.applyPreset(next);
+    const lobbyPreset = document.getElementById('lobby-preset') as HTMLSelectElement | null;
+    if (lobbyPreset) lobbyPreset.value = next;
+    this.lobby.syncLoadout();
+    this.syncTheme();
+  }
+
+  private setReadability(enabled: boolean): void {
+    this.readability = enabled;
+    this.world.setReadability(enabled);
+    const btn = document.getElementById('readability-btn');
+    if (btn) btn.textContent = `READABILITY: ${enabled ? 'ON' : 'OFF'}`;
+  }
+
+  private applyRoomMap(state: RoomState | null): void {
+    if (!state) return;
+    const seed = Number.isFinite(state.mapSeed) ? state.mapSeed : 1337;
+    const preset = resolveTheme(state.preset);
+    if (this.world.map.seed !== seed || this.world.map.preset !== preset) {
+      this.world.loadMap(resolveMapConfig(seed, preset));
+    }
+    this.setPreset(preset, false);
+    this.world.setReadability(this.readability);
+  }
+
+  private bindWaveCallbacks(): void {
+    this.waves.setWaveStartCallback((info: WaveInfo) => {
+      this.waveInfo = info;
+      if (!this.manualPreset && this.campaignMode !== 'coop') {
+        this.setPreset(themeForChapter(info.chapter), false);
+      }
+      this.hud.setWave(info.wave);
+      this.hud.setChapter(info.chapter, info.title);
+      this.audio.playWave();
+      this.hud.showPickup(info.boss ? `BOSS: ${ENEMY_DEFS[info.boss].name}` : `CH ${info.chapter} · WAVE ${info.wave}`);
+      if (!info.boss) {
+        this.lastBossPhase = 0;
+        this.hud.setBossPhase(0);
+        if (this.directorReport.pressure === 'surge' || this.directorReport.intensity > 0.7) this.quips.say('horde');
+        else this.quips.say('wave');
+        if (this.campaignMode === 'coop') this.coop.setPhase('playing', 0);
+      }
+      this.applyChapterRewards(info.chapter);
+    });
+    this.waves.setBossSpawnCallback((kind) => {
+      this.lastBossPhase = 1;
+      this.hud.setBossPhase(1);
+      this.coop.setPhase('boss', 1);
+      this.hud.showPickup(`${ENEMY_DEFS[kind].name} AWAKENS`);
+      this.audio.playBossHorn();
+      this.quips.say('boss', true);
+    });
+    this.enemies.onBossKill = (kill: BossKill) => this.onBossKilled(kill);
+    this.enemies.onPylonHit = (destroyed) => {
+      this.stats.recordWeakpoint();
+      if (destroyed) this.audio.playArmorCrack();
+      else this.audio.playCrit();
+    };
+    this.enemies.onBossPhaseChange = (phase) => {
+      this.lastBossPhase = phase;
+      this.hud.setBossPhase(phase);
+      this.coop.setPhase('boss', phase);
+      this.quips.say('boss_phase', phase >= 3);
+    };
+  }
+
+  private bindEnemyCues(): void {
+    this.enemies.onCue = (cue: EnemyCue) => {
+      switch (cue.kind) {
+        case 'scream':
+          this.audio.playScream();
+          break;
+        case 'shield_break':
+          this.audio.playArmorCrack();
+          this.effects.impactSparks(cue.pos, this.upNormal, 0x9ee8ff);
+          break;
+        case 'boss_sweep':
+          this.audio.playBossHorn();
+          break;
+        case 'boss_rage':
+          this.audio.playBossHorn();
+          this.effects.addScreenShake(0.45);
+          break;
+        case 'pylon_down':
+          this.effects.explosion(cue.pos);
+          this.audio.playExplosion();
+          this.audio.playArmorCrack();
+          this.hud.showPickup('BOSS PYLON DESTROYED · ARMOR STRIPPED');
+          break;
+        case 'shot':
+          break;
+      }
+    };
+    this.enemies.onAreaBlast = (pos, radius) => {
+      this.effects.explosion(pos);
+      this.audio.playExplosion();
+      this.effects.addScreenShake(Math.min(0.4, radius * 0.04));
+    };
+  }
+
   private onPointerLockChange(locked: boolean): void {
     if (locked) {
-      this.audio.ensure();
+      this.ensureAudio();
       if (this.state === 'menu') this.startGame();
       if (this.state === 'paused') {
         this.state = 'playing';
@@ -223,7 +391,7 @@ export class Game {
   }
 
   private beginSoloStory(): void {
-    this.audio.ensure();
+    this.ensureAudio();
     this.coop.disconnect();
     this.campaignMode = 'solo';
     this.matchMode = 'solo';
@@ -241,6 +409,7 @@ export class Game {
     this.reset();
     this.state = 'playing';
     this.hud.showPlaying();
+    this.quips.say('start', true);
     const btn = document.getElementById('start-btn');
     if (btn) btn.textContent = 'SOLO STORY';
   }
@@ -251,6 +420,16 @@ export class Game {
     this.waveInfo = null;
     this.lastBossPhase = 0;
     this.rewardedChapters.clear();
+    this.director.reset();
+    this.directorReport = this.director.evaluate();
+    this.stats.reset();
+    this.quips.reset();
+    this.squad.reset();
+    this.lowHpQuipActive = false;
+    this.reviveStatus = null;
+    this.altActive = false;
+    this.waves.setDirectorReport(this.directorReport);
+    this.world.resetDestructibles();
     this.playerPos.set(0, PLAYER_EYE, 14);
     this.playerVel.set(0, 0, 0);
     this.yaw = Math.PI;
@@ -265,6 +444,7 @@ export class Game {
     this.spawnGrace = 1.6;
     this.sprinting = false;
     this.hasPowerup = false;
+    this.overchargeTimer = 0;
     this.accumulator = 0;
 
     this.input.clearHeldInputs();
@@ -277,7 +457,10 @@ export class Game {
     this.hud.resetLeaderboards();
     this.hud.setSkills(this.skills);
     this.hud.setBossPhase(0);
+    this.hud.setBossStatus(null);
+    this.hud.setSquad([], null);
     this.hud.setPowerup('');
+    this.hud.setDirector('DIRECTOR: CALM');
 
     // Weapon unlocks arrive with chapter 1/3; only health is available at the start.
     this.pickups.spawn('health', 6, 6);
@@ -321,8 +504,12 @@ export class Game {
         }
       }
       this.effects.update(frameDt);
+      this.quips.tick(frameDt);
+      this.updateMusic();
     } else if (this.state === 'victory') {
       this.effects.update(frameDt);
+      this.quips.tick(frameDt);
+      this.updateMusic();
       if (!this.runSubmitted) {
         this.runSubmitted = true;
         void this.submitResults('victory');
@@ -330,11 +517,15 @@ export class Game {
     } else if (this.state === 'menu') {
       // Paused runs keep the live camera/position; only the menu orbits.
       this.idleCamera(time);
+      this.updateMusic();
     }
 
     const dt = frameDt;
     this.hud.update(dt);
-    this.weapons.update(dt, Math.hypot(this.playerVel.x, this.playerVel.z) > 0.5, this.sprinting);
+    this.weapons.update(dt, Math.hypot(this.playerVel.x, this.playerVel.z) > 0.5, this.sprinting, this.input.mouseDown);
+    this.hud.setBossStatus(this.state === 'playing' ? this.enemies.bossStatus : null);
+    if (this.campaignMode === 'coop') this.hud.setSquad(this.squad.roster, this.reviveStatus);
+    else this.hud.setSquad([], null);
     this.applyCameraTransform();
 
     // Sprint FOV kick + recoil shake applied after base transform.
@@ -342,7 +533,18 @@ export class Game {
     this.effects.applyCameraShake(targetFov, dt);
 
     this.world.tick(frameDt);
-    this.coop.tick(frameDt);
+    this.coop.update(frameDt, {
+      x: this.playerPos.x,
+      y: this.playerPos.y,
+      z: this.playerPos.z,
+      yaw: this.yaw,
+      pitch: this.pitch,
+      hp: this.hp,
+      weapon: this.weapons.currentState.def.name,
+      ammo: this.weapons.currentState.ammo,
+      accent: this.accent,
+      downed: this.hp <= 0,
+    });
     this.updateHurtOverlay();
     this.world.render();
   }
@@ -361,23 +563,41 @@ export class Game {
     this.input.beginTick();
     this.spawnGrace = Math.max(0, this.spawnGrace - dt);
     this.dashCooldown = Math.max(0, this.dashCooldown - dt);
+    if (this.overchargeTimer > 0) {
+      this.overchargeTimer = Math.max(0, this.overchargeTimer - dt);
+      if (this.overchargeTimer === 0 && !this.hasPowerup) this.hud.setPowerup('');
+      else if (this.overchargeTimer > 0 && !this.hasPowerup) this.hud.setPowerup(`OVERCHARGE +40% · ${this.overchargeTimer.toFixed(1)}S`);
+    }
+    this.stats.tick(dt);
+    this.quips.tick(dt);
+    this.updateRevive(dt);
     this.regenAmmo(dt);
     this.handleWeaponSwitch();
+    const prevX = this.playerPos.x;
+    const prevZ = this.playerPos.z;
     this.updatePlayer(dt);
+    const nearCover = this.isNearCover();
+    this.director.recordMovement(Math.hypot(this.playerPos.x - prevX, this.playerPos.z - prevZ), nearCover, this.sprinting);
     this.handleShooting();
     this.updateEnemies(dt);
+    this.processDestructionEvents();
     this.updatePickups(dt);
-    this.coop.updateSnapshot({
-      x: this.playerPos.x,
-      y: this.playerPos.y,
-      z: this.playerPos.z,
-      yaw: this.yaw,
-      pitch: this.pitch,
-      hp: this.hp,
-      weapon: this.weapons.currentState.def.name,
-      ammo: this.weapons.currentState.ammo,
-    });
+    this.directorReport = this.director.tick(dt);
+    this.stats.recordIntensity(this.directorReport.intensity);
+    this.waves.setDirectorReport(this.directorReport);
+    this.updateMusic();
+    this.hud.setDirector(`DIRECTOR: ${this.directorReport.pressure.toUpperCase()} · ${Math.round(this.directorReport.intensity * 100)}%`);
     this.syncHud();
+  }
+
+  private isNearCover(): boolean {
+    for (const c of this.world.colliders) {
+      if (c.height <= 0 || c.destructible) continue;
+      const cx = Math.max(c.minX, Math.min(this.playerPos.x, c.maxX));
+      const cz = Math.max(c.minZ, Math.min(this.playerPos.z, c.maxZ));
+      if (Math.hypot(this.playerPos.x - cx, this.playerPos.z - cz) < 3.2) return true;
+    }
+    return false;
   }
 
   private handleWeaponSwitch(): void {
@@ -461,29 +681,29 @@ export class Game {
     this.playerPos.y += this.playerVel.y * dt;
     this.playerPos.z += this.playerVel.z * dt;
 
-    // Ground
-    if (this.playerPos.y <= PLAYER_EYE) {
-      this.playerPos.y = PLAYER_EYE;
+    // Ground / ramps / elevated terraces
+    const floorY = PLAYER_EYE + this.world.groundHeightAt(this.playerPos.x, this.playerPos.z);
+    if (this.playerPos.y <= floorY) {
+      this.playerPos.y = floorY;
       this.playerVel.y = 0;
       this.onGround = true;
     } else {
       this.onGround = false;
     }
 
-    // World collision; fall back to the pre-collision position if resolution fails.
-    const prevX = this.playerPos.x;
-    const prevZ = this.playerPos.z;
-    const resolved = this.world.resolveCircle(prevX, prevZ, PLAYER_RADIUS);
-    if (Number.isFinite(resolved.x) && Number.isFinite(resolved.z)) {
-      this.playerPos.x = resolved.x;
-      this.playerPos.z = resolved.z;
-    } else {
-      this.playerPos.x = prevX;
-      this.playerPos.z = prevZ;
+    // World collision; bounded circle-vs-AABB resolution.
+    this.world.resolveCircle(this.playerPos, PLAYER_RADIUS);
+
+    const laneBoost = this.world.tryDashLane(this.playerPos.x, this.playerPos.z, this.playerVel.x, this.playerVel.z);
+    if (laneBoost) {
+      this.playerVel.x += laneBoost.x;
+      this.playerVel.z += laneBoost.z;
+      this.audio.playJump();
+      this.hud.showPickup('DASH LANE BOOST');
     }
 
-    const padForce = this.world.tryJumpPad(this.playerPos.x, this.playerPos.y, this.playerPos.z);
-    if (padForce !== null) {
+    const padForce = this.world.tryJumpPad(this.playerPos.x, this.playerPos.z, PLAYER_RADIUS);
+    if (padForce > 0) {
       this.playerVel.y = padForce;
       this.onGround = false;
       this.audio.playJump();
@@ -498,7 +718,10 @@ export class Game {
   }
 
   private handleShooting(): void {
-    const result = this.weapons.tryFire(this.input.mouseDown, this.input.justPressedMouse);
+    const altDown = this.input.wantsAltFire();
+    const engagedAlt = altDown && !this.altActive;
+    this.altActive = altDown;
+    const result = this.weapons.tryFire(this.input.mouseDown, this.input.justPressedMouse, altDown);
     if (result.justClickedEmpty) {
       this.audio.playEmpty();
       this.syncWeaponHud();
@@ -507,21 +730,107 @@ export class Game {
     if (!result.fired) return;
 
     const def = this.weapons.currentState.def;
-    this.effects.addScreenShake(def.screenShake);
+    this.effects.addScreenShake(def.screenShake * result.screenShakeMul);
 
     const muzzleWorld = this.weapons.getMuzzleWorldPosition(this.tmpVecA.clone());
     this.effects.muzzleFlash(muzzleWorld, def.color);
+    if (engagedAlt) this.hud.showPickup(`${def.altFire.name.toUpperCase()} ENGAGED`);
 
-    let shot: ShotResult = { hit: false, kill: false };
+    let shot: ShotResult = { hit: false, kill: false, crit: false };
     if (def.id === 'cannon') {
-      this.fireCannon(def.damage, def.projectileSpeed ?? 38);
+      this.fireCannon(def.damage * result.damageMul, (def.projectileSpeed ?? 38) * result.projectileSpeedMul, result.radiusMul);
       // Rockets only score on impact; count as a "hit" for hitmarker when detonating later.
     } else {
-      shot = this.fireHitscan(def);
+      shot = this.fireHitscan(def, result);
     }
 
-    if (shot.hit) this.hud.flashHitmarker(shot.kill);
+    if (def.id !== 'cannon') {
+      this.stats.recordShot(shot.hit);
+      this.director.recordShot(shot.hit);
+    }
+    if (shot.hit) this.hud.flashHitmarker(shot.kill, shot.crit);
     this.syncWeaponHud();
+  }
+
+  private onEnemyDamaged(info: DamageInfo): void {
+    if (info.weakpoint) {
+      this.stats.recordWeakpoint();
+      this.audio.playCrit();
+    }
+    // Shield break audio is driven by the EnemyManager 'shield_break' cue.
+    if (!info.killed) return;
+    const streak = this.stats.recordKill(info.weakpoint);
+    this.score += info.score;
+    this.director.recordKill();
+    this.audio.playKill();
+    this.pickups.maybeDropFromEnemy(info.position.x, info.position.z);
+    if (streak >= 2) {
+      this.hud.showPickup(`${streak}X MULTI-KILL`);
+      this.quips.say('multikill', streak >= 4);
+    }
+  }
+
+  private updateRevive(dt: number): void {
+    if (this.campaignMode !== 'coop') {
+      this.reviveStatus = null;
+      return;
+    }
+    const status = this.squad.update(dt, this.playerPos, this.input.keys.has('KeyF'));
+    this.reviveStatus = status;
+    if (status.completedHandle) {
+      this.stats.recordRevive();
+      this.audio.playRevive();
+      this.quips.say('revive');
+      this.hud.showPickup(`REVIVED ${status.completedHandle}`);
+      this.coop.broadcastEvent('revive', { text: `${this.quips.callsign} revived ${status.completedHandle}` });
+    }
+  }
+
+  private onRoomEvent(event: RoomEvent): void {
+    if (event.name === 'revive') {
+      this.audio.playRevive();
+      const text = event.text ?? 'SQUADMATE BACK ON THEIR FEET';
+      this.hud.showPickup(text);
+      this.quips.say('revive');
+    } else if (event.name === 'quip' && event.text) {
+      const sender = this.coop.roomState?.players.find((p) => p.id === event.from)?.handle ?? 'SQUAD RADIO';
+      this.audio.playRadio();
+      this.hud.showQuip(event.text, sender);
+    }
+  }
+
+  private processDestructionEvents(): void {
+    let guard = 0;
+    while (guard++ < 12) {
+      const events = this.world.popDestructionEvents();
+      for (const ev of events) this.handleDestruction(ev);
+      const next = this.pendingExplosions.shift();
+      if (!next && events.length === 0) break;
+      if (next) this.detonateBarrel(next.x, next.z, next.depth);
+    }
+    if (guard >= 12) this.pendingExplosions.length = 0;
+  }
+
+  private handleDestruction(ev: DestructionEvent): void {
+    this.pickups.spawnDrop(ev.drop, ev.x, ev.z);
+    if (ev.drop === 'explosive') this.pendingExplosions.push({ x: ev.x, z: ev.z, depth: 0 });
+    else if (ev.explosive) {
+      this.effects.explosion(new THREE.Vector3(ev.x, 0.7, ev.z));
+      this.audio.playExplosion();
+    }
+  }
+
+  private detonateBarrel(x: number, z: number, depth: number): void {
+    if (depth >= 4) return;
+    const pos = new THREE.Vector3(x, 0.7, z);
+    this.effects.explosion(pos);
+    this.audio.playExplosion();
+    const radius = 5;
+    const damage = 110;
+    this.enemies.explodeAt(pos, radius, damage, () => {}, (info) => this.onEnemyDamaged(info));
+    this.world.explodeCrates(pos, radius, damage);
+    const d = Math.hypot(x - this.playerPos.x, z - this.playerPos.z);
+    if (d < 3.4 && this.spawnGrace <= 0) this.damagePlayer(Math.round(18 * (1 - d / 3.4)));
   }
 
   private getAimDirection(out: THREE.Vector3): THREE.Vector3 {
@@ -531,59 +840,58 @@ export class Game {
     return out.normalize();
   }
 
-  private fireHitscan(def: { id: WeaponId; damage: number; pellets?: number; spread: number; knockback: number; color: number }): ShotResult {
+  private fireHitscan(def: { id: WeaponId; damage: number; pellets?: number; spread: number; knockback: number; color: number }, fire: FireResult): ShotResult {
     const pellets = def.pellets ?? 1;
+    const damage = def.damage * fire.damageMul * this.damageMultiplier();
+    const spread = def.spread * fire.spreadMul;
+    const maxRange = fire.piercing ? 180 : 140;
     this.world.camera.getWorldPosition(this.tmpVecB);
     let anyHit = false;
     let anyKill = false;
+    let anyCrit = false;
 
     for (let i = 0; i < pellets; i++) {
       const dir = this.getAimDirection(this.tmpDir);
       // Random spread
-      dir.x += (Math.random() - 0.5) * def.spread;
-      dir.y += (Math.random() - 0.5) * def.spread;
-      dir.z += (Math.random() - 0.5) * def.spread;
+      dir.x += (Math.random() - 0.5) * spread;
+      dir.y += (Math.random() - 0.5) * spread;
+      dir.z += (Math.random() - 0.5) * spread;
       dir.normalize();
 
-      const enemyHit = this.enemies.hitscan(this.tmpVecB, dir, 140);
       const staticHit = this.rayStatic(this.tmpVecB, dir);
+      const maxEnemyDist = staticHit ? Math.min(maxRange, staticHit.t) : maxRange;
+      // Enemies behind solid cover cannot be damaged: cap the enemy ray at the static hit.
+      const hits = this.enemies.hitscanAllFrom(
+        this.tmpVecB, dir, maxEnemyDist, damage, fire.piercing,
+        (info) => this.onEnemyDamaged(info),
+      );
+      const enemyHit = hits[0];
 
-      const enemyDist = enemyHit ? enemyHit.distance : Infinity;
+      const enemyDist = enemyHit?.hit ? enemyHit.point.distanceTo(this.tmpVecB) : Infinity;
       const staticDist = staticHit ? staticHit.t : Infinity;
 
       // Muzzle/tracer start offset near the viewmodel muzzle (reuses scratch vectors).
       this.muzzleOffset.copy(this.viewOffset).applyEuler(this.camEuler);
       this.tracerStart.copy(this.tmpVecB).add(this.muzzleOffset);
 
-      if (enemyHit && enemyDist <= staticDist) {
-        this.knockDir.copy(dir);
-        this.knockDir.y = 0;
-        if (this.knockDir.lengthSq() < 0.0001) this.knockDir.set(0, 0, -1);
-        this.knockDir.normalize();
-
-        const res = this.enemies.applyDamage(
-          enemyHit.enemy,
-          def.damage * this.damageMultiplier(),
-          this.knockDir,
-          def.knockback,
-        );
-        if (res.hit) {
-          anyHit = true;
-          this.effects.bloodBurst(res.point);
-          this.hitNormal.copy(dir).multiplyScalar(-1);
-          this.effects.impactSparks(res.point, this.hitNormal, def.id === 'shotgun' ? 0xffc98a : 0xffe6b0);
-          this.audio.playHit();
-          if (res.killed) {
-            anyKill = true;
-            this.score += res.score;
-            this.audio.playKill();
-            this.pickups.maybeDropFromEnemy(enemyHit.enemy.mesh.position.x, enemyHit.enemy.mesh.position.z);
-          }
-        }
+      if (enemyHit?.hit && enemyDist <= staticDist) {
+        anyHit = true;
+        if (enemyHit.killed) anyKill = true;
+        if (enemyHit.weakpoint) anyCrit = true;
+        this.effects.bloodBurst(enemyHit.point, enemyHit.weakpoint ? 0xffcf66 : 0xc4483a);
+        this.hitNormal.copy(dir).multiplyScalar(-1);
+        this.effects.impactSparks(enemyHit.point, this.hitNormal, enemyHit.weakpoint ? 0xffe08a : def.color);
+        this.audio.playHit();
         this.effects.spawnBulletTracer(this.tracerStart, enemyHit.point, def.color);
       } else if (staticHit) {
         this.hitPoint.copy(this.tmpVecB).addScaledVector(dir, staticHit.t);
-        this.effects.impactSparks(this.hitPoint, staticHit.normal, 0xffe8b0);
+        const destroyed = this.world.damageCrateAt(this.hitPoint, damage);
+        if (destroyed) {
+          this.effects.explosion(this.hitPoint);
+          this.audio.playExplosion();
+        } else {
+          this.effects.impactSparks(this.hitPoint, staticHit.normal, 0xffe8b0);
+        }
         this.effects.spawnBulletTracer(this.tracerStart, this.hitPoint, def.color);
       } else {
         this.tracerEnd.copy(this.tmpVecB).addScaledVector(dir, 70);
@@ -591,7 +899,7 @@ export class Game {
       }
     }
 
-    return { hit: anyHit, kill: anyKill };
+    return { hit: anyHit, kill: anyKill, crit: anyCrit };
   }
 
   private rayStatic(origin: THREE.Vector3, dir: THREE.Vector3): { t: number; normal: THREE.Vector3 } | null {
@@ -683,40 +991,46 @@ export class Game {
     return { t, nx, ny, nz };
   }
 
-  private fireCannon(damage: number, speed: number): void {
+  private fireCannon(damage: number, speed: number, radiusMul = 1): void {
     this.world.camera.getWorldPosition(this.tmpVecB);
     this.getAimDirection(this.tmpDir);
     this.tmpVecB.addScaledVector(this.tmpDir, 0.8);
     this.tmpVecB.y -= 0.05;
-    // spawnProjectileFromPlayer copies values into projectile state.
-    this.enemies.spawnProjectileFromPlayer(this.tmpVecB, this.tmpDir, speed, damage * this.damageMultiplier());
+    this.enemies.spawnProjectileFromPlayer(this.tmpVecB, this.tmpDir, speed, damage * this.damageMultiplier(), radiusMul);
   }
 
   private updateEnemies(dt: number): void {
-    this.waves.update(dt, this.playerPos);
+    this.waves.updateWaves(dt, this.playerPos);
 
-    this.enemies.update(dt, this.playerPos, (damage, sourceX, sourceZ) => {
+    this.enemies.update(dt, this.playerPos, (damage, sourcePos) => {
       if (this.spawnGrace > 0) return;
-      this.damagePlayer(damage, sourceX, sourceZ);
+      this.damagePlayer(damage, sourcePos.x, sourcePos.z);
     });
 
-    this.enemies.updatePlayerProjectiles(dt, (pos, damage) => {
+    this.waves.update(dt, this.playerPos, (hazard, damage) => {
+      if (this.spawnGrace > 0) return;
+      const radius = hazard === 'pulse_beacon' ? 5.5 : hazard === 'ember_rain' ? 6.2 : 4.5;
+      this.enemies.spawnAreaDenial(this.playerPos.x, this.playerPos.z, radius, 0.95, damage);
+      this.hud.showPickup(`INCOMING ${hazard.replace(/_/g, ' ').toUpperCase()} · MOVE!`);
+    });
+
+    this.enemies.updatePlayerProjectiles(dt, (pos, damage, radiusMul) => {
       this.effects.explosion(pos);
       this.audio.playExplosion();
 
-      const result = this.enemies.applyExplosion(
-        pos,
-        (WEAPONS.cannon.explosionRadius ?? 4.5) + this.skills.blast_radius * 0.8,
-        damage * this.damageMultiplier(),
-        WEAPONS.cannon.knockback,
-      );
-      for (const kill of result.bossKills) this.onBossKilled(kill);
+      const radius = (WEAPONS.cannon.explosionRadius ?? 4.5) * radiusMul + this.skills.blast_radius * 0.8;
+      let hits = 0;
+      let kills = 0;
+      this.enemies.explodeAt(pos, radius, damage * this.damageMultiplier(), () => {}, (info) => {
+        hits++;
+        if (info.killed) kills++;
+        this.onEnemyDamaged(info);
+      });
+      this.world.explodeCrates(pos, radius, damage);
 
-      if (result.hits > 0) {
-        this.hud.flashHitmarker(result.kills > 0);
-        if (result.kills > 0) this.audio.playKill();
-        this.score += result.score;
-      }
+      this.stats.recordShot(hits > 0);
+      this.director.recordShot(hits > 0);
+      if (hits > 0) this.hud.flashHitmarker(kills > 0);
 
       // Rocket splash can hurt the player even when no enemy was hit.
       const dx = pos.x - this.playerPos.x;
@@ -724,16 +1038,21 @@ export class Game {
       const dy = pos.y - (this.playerPos.y - 0.4);
       const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
       if (d < 3.2) this.damagePlayer(Math.max(5, Math.round(28 * (1 - d / 3.2))), pos.x, pos.z);
-
-      for (let i = 0; i < result.kills; i++) {
-        this.pickups.maybeDropFromEnemy(pos.x + (Math.random() - 0.5) * 2, pos.z + (Math.random() - 0.5) * 2);
-      }
     });
   }
 
   private damagePlayer(amount: number, sourceX?: number, sourceZ?: number): void {
     if (this.state !== 'playing') return;
     this.hp -= amount;
+    this.director.recordDamage(amount);
+    this.stats.recordDamage(amount);
+    const hpPct = this.hp / this.maxHp;
+    if (hpPct <= 0.3 && !this.lowHpQuipActive) {
+      this.lowHpQuipActive = true;
+      this.quips.say('lowhp', true);
+    } else if (hpPct > 0.5) {
+      this.lowHpQuipActive = false;
+    }
 
     // Knock the player away from the damage source (touch attacks / spits).
     if (sourceX !== undefined && sourceZ !== undefined) {
@@ -763,7 +1082,8 @@ export class Game {
     if (this.state !== 'playing') return;
     this.state = 'dead';
     this.deadTimer = 1.0;
-    this.hud.showDeath(this.waves.wave, this.score, this.deadTimer);
+    this.quips.say('downed', true);
+    this.hud.showDeath(this.waves.wave, this.score, this.deadTimer, this.stats.summary());
     // Release the cursor so the result boards and restart button are usable.
     if (document.pointerLockElement) document.exitPointerLock();
   }
@@ -790,20 +1110,30 @@ export class Game {
         this.syncHud();
         return;
       }
-      if (pickup.kind === 'shotgun' && !this.weapons.unlocked.shotgun) {
-        this.hud.showPickup('SHOTGUN UNLOCKS IN CH 1');
-        return;
-      }
-      if (pickup.kind === 'cannon' && !this.weapons.unlocked.cannon) {
-        this.hud.showPickup('CANNON UNLOCKS IN CH 3');
+      const unlockChapter: Partial<Record<typeof pickup.kind, number>> = {
+        shotgun: 1, cannon: 3, plasma: 5, rail: 8,
+      };
+      const chapter = unlockChapter[pickup.kind];
+      if (chapter && pickup.kind in this.weapons.unlocked && !this.weapons.unlocked[pickup.kind as WeaponId]) {
+        this.hud.showPickup(`${pickup.kind.toUpperCase()} UNLOCKS IN CH ${chapter}`);
         return;
       }
       if (pickup.kind === 'health') {
         this.hp = Math.min(this.hp + 25, this.maxHp);
+      } else if (pickup.kind === 'overcharge') {
+        this.overchargeTimer = 12;
+      } else if (pickup.kind === 'ammo') {
+        for (const id of ['shotgun', 'plasma', 'rail', 'cannon'] as const) {
+          if (this.weapons.unlocked[id]) this.weapons.addAmmo(id, Math.ceil(this.weapons.states[id].def.reserveMax * 0.3));
+        }
       } else if (pickup.kind === 'shotgun') {
         this.weapons.addAmmo('shotgun', 8);
-      } else if (pickup.kind === 'cannon') {
-        this.weapons.addAmmo('cannon', 3);
+      } else if (pickup.kind === 'plasma') {
+        if (this.weapons.unlocked.plasma) this.weapons.addAmmo('plasma', 80);
+      } else if (pickup.kind === 'rail') {
+        if (this.weapons.unlocked.rail) this.weapons.addAmmo('rail', 6);
+      } else if (pickup.kind === 'cannon' || pickup.kind === 'rocket') {
+        if (this.weapons.unlocked.cannon) this.weapons.addAmmo('cannon', 3);
       }
       this.hud.showPickup(pickup.label);
       this.audio.playPickup();
@@ -817,8 +1147,10 @@ export class Game {
     cam.rotation.set(this.pitch, this.yaw, 0, 'YXZ');
   }
 
-  private onBossKilled(kill: { kind: EnemyKind; name: string; x: number; z: number }): void {
+  private onBossKilled(kill: BossKill): void {
     if (!this.waveInfo?.boss || this.waveInfo.boss !== kill.kind) return;
+    this.stats.recordBoss();
+    this.quips.say('boss_kill', true);
     if (kill.kind === 'pharaoh_dreadnought') {
       if (!this.hasPowerup) {
         this.pickups.spawn('sunforged', kill.x, kill.z);
@@ -833,7 +1165,8 @@ export class Game {
   private victory(): void {
     if (this.state !== 'playing') return;
     this.state = 'victory';
-    this.hud.showVictory(this.waves.wave, this.score);
+    this.quips.say('victory', true);
+    this.hud.showVictory(this.waves.wave, this.score, this.stats.summary());
     if (document.pointerLockElement) document.exitPointerLock();
   }
 
@@ -847,16 +1180,29 @@ export class Game {
     } catch {
       storedTeam = [];
     }
-    const remoteTeam = this.coop.state?.players
+    const remoteTeam = this.coop.roomState?.players
       .filter((p) => p.id !== this.coop.selfId)
       .map((p) => p.handle) ?? [];
     const team = this.matchMode === 'team' && remoteTeam.length ? remoteTeam : storedTeam;
+    const s = this.stats.summary();
+    const meta: RunMetadata = {
+      ...this.director.metadata(),
+      preset: this.world.map.preset,
+      map_id: this.world.map.id,
+      map_seed: this.world.map.seed,
+      kills: s.kills,
+      crits: s.crits,
+      revives: s.revives,
+      bosses: s.bosses,
+      adaptive_tier: s.adaptiveTier,
+    };
     const base = {
       handle,
       arena_id: 'sam-campaign',
       score: this.score,
       waves_cleared: this.waves.wave,
       duration_ms: Math.max(0, Math.round(performance.now() - this.runStartTime)),
+      meta,
     };
 
     // Game Over and Victory both show all four boards: Solo/Team × Regional/Worldwide.
@@ -893,7 +1239,7 @@ export class Game {
   }
 
   private damageMultiplier(): number {
-    return this.hasPowerup ? 1.3 : 1;
+    return (this.hasPowerup ? 1.3 : 1) * (this.overchargeTimer > 0 ? 1.4 : 1);
   }
 
   private regenAmmo(dt: number): void {
@@ -933,11 +1279,13 @@ export class Game {
   }
 
   private enterLobby(config: LobbyConfig): void {
-    this.audio.ensure();
+    this.ensureAudio();
     this.lobbyConfig = config;
+    this.accent = accentForHandle(config.handle);
+    this.quips.callsign = squadCallsign(config.handle);
     localStorage.setItem('sam-arena-handle', config.handle);
     localStorage.setItem('sam-arena-region', config.region);
-    localStorage.setItem('sam-arena-team', JSON.stringify(config.teamMembers));
+    localStorage.setItem('sam-arena-team', JSON.stringify(config.teamName ? [config.teamName] : []));
     this.lobby.show();
     if (config.mode === 'coop') {
       this.campaignMode = 'coop';
@@ -948,6 +1296,7 @@ export class Game {
       this.coop.disconnect();
       this.campaignMode = 'solo';
       this.matchMode = 'solo';
+      this.manualPreset = false;
       this.lobby.setStatus('Solo Story ready. Press LAUNCH to begin.');
       this.lobby.setRoom(null, '');
     }
@@ -958,15 +1307,18 @@ export class Game {
     const useCoop = config.mode === 'coop' && this.coop.status === 'connected' && this.coop.selfId !== '';
     this.campaignMode = useCoop ? 'coop' : 'solo';
     this.matchMode = useCoop ? 'team' : 'solo';
-    if (useCoop) {
+    if (useCoop && this.coop.roomState) {
+      this.applyRoomMap(this.coop.roomState);
       this.coop.setPhase('playing', 0);
       this.coop.broadcastEvent('run_start');
     } else {
       this.coop.disconnect();
       this.lobby.setStatus('Room unavailable — Solo Story fallback engaged.');
+      this.world.loadMap(resolveMapConfig(config.mapSeed, config.preset));
+      this.setPreset(config.preset, false);
     }
     this.lobby.hide();
-    this.audio.ensure();
+    this.ensureAudio();
     this.input.requestLock();
     this.startGame();
   }
@@ -975,6 +1327,7 @@ export class Game {
     this.coop.disconnect();
     this.campaignMode = 'solo';
     this.matchMode = 'solo';
+    this.manualPreset = false;
     this.lobbyConfig = null;
     this.lobby.hide();
     this.lobby.setRoom(null, '');
@@ -984,8 +1337,10 @@ export class Game {
   }
 
   private onRoomState(state: RoomState): void {
+    this.applyRoomMap(state);
     this.lobby.setRoom(state, this.coop.selfId);
     this.ghosts.update(state.players, this.coop.selfId);
+    this.squad.sync(state.players, this.coop.selfId);
     if (state.bossPhase !== this.lastBossPhase) {
       this.lastBossPhase = state.bossPhase;
       this.hud.setBossPhase(state.bossPhase);
@@ -1007,7 +1362,7 @@ export class Game {
     }
   }
 
-  private onRoomStatus(status: 'offline' | 'connecting' | 'connected' | 'error', message?: string): void {
+  private onRoomStatus(status: 'idle' | 'offline' | 'connecting' | 'connected' | 'error', message?: string): void {
     if (status === 'connecting') {
       this.lobby.setStatus('Opening room connection...');
     } else if (status === 'connected') {
@@ -1031,9 +1386,15 @@ export class Game {
   private syncWeaponHud(): void {
     const state = this.weapons.currentState;
     this.hud.setWeapon(state.def.name, state.ammo);
+    this.hud.setReload(state.reloadTimer > 0 ? `RELOAD ${state.reloadTimer.toFixed(1)}S` : '');
     this.hud.setActiveSlot(state.def.slot);
-    this.hud.setSlotEmpty(2, !this.weapons.unlocked.shotgun || this.weapons.states.shotgun.ammo === 0);
-    this.hud.setSlotEmpty(3, !this.weapons.unlocked.cannon || this.weapons.states.cannon.ammo === 0);
+    for (const id of WEAPON_ORDER) {
+      const s = this.weapons.states[id];
+      this.hud.setSlotEmpty(
+        WEAPONS[id].slot,
+        !this.weapons.unlocked[id] || (s.ammo === 0 && s.reserve === 0),
+      );
+    }
   }
 
   private ensureFpsEl(): void {

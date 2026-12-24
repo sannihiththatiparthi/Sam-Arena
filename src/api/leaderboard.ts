@@ -1,6 +1,23 @@
-export type GameMode = 'solo' | 'team';
+﻿export type GameMode = 'solo' | 'team';
 export type LeaderboardScope = 'regional' | 'worldwide';
 export type RegionCode = 'AP-South' | 'US-East' | 'EU-West';
+
+export interface RunMetadata {
+  preset?: string;
+  map_seed?: number;
+  map_id?: string;
+  director_pressure?: string;
+  director_intensity?: number;
+  rush_ratio?: number;
+  accuracy?: number;
+  ttk?: number;
+  damage_taken?: number;
+  kills?: number;
+  crits?: number;
+  revives?: number;
+  bosses?: number;
+  adaptive_tier?: number;
+}
 
 export interface LeaderboardRun {
   id: string;
@@ -15,6 +32,7 @@ export interface LeaderboardRun {
   duration_ms: number;
   created_at: string;
   rank?: number;
+  meta?: RunMetadata | null;
 }
 
 const API_BASE = ((import.meta.env.VITE_API_URL as string | undefined) ??
@@ -71,6 +89,7 @@ export interface RunPayload {
   score: number;
   waves_cleared: number;
   duration_ms: number;
+  meta?: RunMetadata;
 }
 
 export interface LeaderboardQuery {

@@ -2,7 +2,7 @@
 import { ARENA_HALF, clamp, randRange } from './types.ts';
 import type { World } from './world.ts';
 
-export type PickupKind = 'health' | 'shotgun' | 'cannon' | 'sunforged';
+export type PickupKind = 'health' | 'shotgun' | 'cannon' | 'plasma' | 'rail' | 'rocket' | 'ammo' | 'overcharge' | 'sunforged';
 
 interface Pickup {
   active: boolean;
@@ -66,13 +66,21 @@ export class PickupManager {
   private labelFor(kind: PickupKind): string {
     if (kind === 'health') return '+25 HEALTH';
     if (kind === 'shotgun') return '+8 SHELLS';
-    if (kind === 'cannon') return '+3 ROCKETS';
+    if (kind === 'cannon' || kind === 'rocket') return '+3 ROCKETS';
+    if (kind === 'plasma') return '+80 PLASMA CELLS';
+    if (kind === 'rail') return '+6 RAIL SLUGS';
+    if (kind === 'ammo') return 'AMMO CACHE · ALL WEAPONS';
+    if (kind === 'overcharge') return 'TEMP OVERCHARGE · DAMAGE +40%';
     return 'EXCLUSIVE: SUNFORGED CORE';
   }
 
   spawnRandom(): void {
     const roll = Math.random();
-    const kind: PickupKind = roll < 0.45 ? 'health' : roll < 0.75 ? 'shotgun' : 'cannon';
+    const kind: PickupKind = roll < 0.38 ? 'health'
+      : roll < 0.6 ? 'ammo'
+      : roll < 0.78 ? 'shotgun'
+      : roll < 0.9 ? 'plasma'
+      : 'overcharge';
     this.spawn(kind);
   }
 
@@ -86,7 +94,9 @@ export class PickupManager {
     }
     p.active = true;
     p.kind = kind;
-    p.value = kind === 'health' ? 25 : kind === 'shotgun' ? 8 : kind === 'cannon' ? 3 : 1;
+    p.value = kind === 'health' ? 25 : kind === 'shotgun' ? 8
+      : kind === 'cannon' || kind === 'rocket' ? 3
+      : kind === 'rail' ? 6 : kind === 'plasma' ? 80 : 1;
     p.phase = Math.random() * Math.PI * 2;
 
     // Find a spot not too close to center
@@ -149,6 +159,40 @@ export class PickupManager {
       ring.rotation.x = Math.PI / 2;
       p.mesh.add(ring);
       p.baseY = 0.85;
+    } else if (kind === 'ammo') {
+      const mat = new THREE.MeshBasicMaterial({ color: 0xffd26a });
+      const box = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.42, 0.42), mat);
+      const band = new THREE.Mesh(new THREE.BoxGeometry(0.64, 0.1, 0.46), new THREE.MeshBasicMaterial({ color: 0x7a4c12 }));
+      const ring = new THREE.Mesh(ringGeo, new THREE.MeshBasicMaterial({ color: 0xffe8a0 }));
+      ring.rotation.x = Math.PI / 2;
+      p.mesh.add(box, band, ring);
+      p.baseY = 0.85;
+    } else if (kind === 'overcharge') {
+      const mat = new THREE.MeshBasicMaterial({ color: 0xff7a2a });
+      const core = new THREE.Mesh(new THREE.IcosahedronGeometry(0.38, 0), mat);
+      const halo = new THREE.Mesh(
+        new THREE.TorusGeometry(0.58, 0.07, 8, 22),
+        new THREE.MeshBasicMaterial({ color: 0xffd070 }),
+      );
+      halo.rotation.x = Math.PI / 3;
+      p.mesh.add(core, halo);
+      p.baseY = 1.1;
+      p.radius = 1.0;
+    } else if (kind === 'plasma') {
+      const mat = new THREE.MeshBasicMaterial({ color: 0x5ce6ff });
+      const cell = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.2, 0.55, 8), mat);
+      const ring = new THREE.Mesh(ringGeo, new THREE.MeshBasicMaterial({ color: 0x9ef2ff }));
+      ring.rotation.x = Math.PI / 2;
+      p.mesh.add(cell, ring);
+      p.baseY = 0.9;
+    } else if (kind === 'rail') {
+      const mat = new THREE.MeshBasicMaterial({ color: 0xd49aff });
+      const slug = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.65, 8), mat);
+      slug.rotation.z = -Math.PI / 2;
+      const ring = new THREE.Mesh(ringGeo, new THREE.MeshBasicMaterial({ color: 0xf0d6ff }));
+      ring.rotation.x = Math.PI / 2;
+      p.mesh.add(slug, ring);
+      p.baseY = 0.9;
     } else if (kind === 'sunforged') {
       const mat = new THREE.MeshBasicMaterial({ color: 0xffd96a });
       const core = new THREE.Mesh(new THREE.OctahedronGeometry(0.45, 0), mat);
@@ -188,10 +232,22 @@ export class PickupManager {
   maybeDropFromEnemy(x: number, z: number): void {
     if (Math.random() > 0.28) return;
     const roll = Math.random();
-    const kind: PickupKind = roll < 0.45 ? 'health' : roll < 0.75 ? 'shotgun' : 'cannon';
+    const kind: PickupKind = roll < 0.36 ? 'health'
+      : roll < 0.58 ? 'ammo'
+      : roll < 0.78 ? 'shotgun'
+      : roll < 0.9 ? 'plasma'
+      : 'overcharge';
     // Clamp to arena
     const cx = clamp(x, -ARENA_HALF + 3, ARENA_HALF - 3);
     const cz = clamp(z, -ARENA_HALF + 3, ARENA_HALF - 3);
     this.spawn(kind, cx, cz);
+  }
+
+  /** Spawn a drop from a destroyed crate or barrel. */
+  spawnDrop(drop: 'health' | 'ammo' | 'overcharge' | 'explosive', x: number, z: number): void {
+    if (drop === 'explosive') return; // handled as a chain detonation by Game
+    const cx = clamp(x, -ARENA_HALF + 3, ARENA_HALF - 3);
+    const cz = clamp(z, -ARENA_HALF + 3, ARENA_HALF - 3);
+    this.spawn(drop, cx, cz);
   }
 }

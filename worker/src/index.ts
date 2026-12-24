@@ -4,6 +4,7 @@ type Phase = 'lobby' | 'playing' | 'boss' | 'victory' | 'defeat';
 type Mode = 'solo' | 'team';
 type Scope = 'regional' | 'worldwide';
 type Region = 'AP-South' | 'US-East' | 'EU-West';
+type Preset = 'desert' | 'foundry' | 'horror';
 
 export interface Env {
   DATABASE_URL: string;
@@ -22,6 +23,8 @@ interface PlayerState {
   hp: number;
   weapon: string;
   ammo: number;
+  accent: number;
+  downed: boolean;
   ready: boolean;
   isHost: boolean;
 }
@@ -31,10 +34,13 @@ interface RoomState {
   region: Region;
   phase: Phase;
   bossPhase: number;
+  mapSeed: number;
+  preset: Preset;
   players: PlayerState[];
 }
 
 type ClientMessage =
+  | { type: 'join'; handle?: string; region?: Region; mode?: 'solo' | 'coop'; room?: string; mapSeed?: number; preset?: Preset }
   | { type: 'ready'; ready: boolean }
   | { type: 'snapshot'; snapshot: Partial<PlayerState> }
   | { type: 'phase'; phase: Phase; bossPhase?: number }
@@ -101,6 +107,28 @@ function isRegion(v: unknown): v is Region {
 }
 function isPhase(v: unknown): v is Phase {
   return PHASES.includes(v as Phase);
+}
+function isPreset(v: unknown): v is Preset {
+  return v === 'desert' || v === 'foundry' || v === 'horror';
+}
+
+/** Whitelist small scalar metadata for optional run telemetry. */
+function normalizeMeta(v: unknown): Record<string, string | number> {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return {};
+  const allowed = new Set([
+    'preset', 'map_seed', 'map_id',
+    'director_pressure', 'director_intensity',
+    'rush_ratio', 'accuracy', 'ttk', 'damage_taken',
+    'kills', 'crits', 'revives', 'bosses', 'adaptive_tier',
+  ]);
+  const out: Record<string, string | number> = {};
+  for (const [key, value] of Object.entries(v as Record<string, unknown>)) {
+    if (!allowed.has(key)) continue;
+    if (typeof value === 'string') out[key] = asString(value, 40);
+    else if (typeof value === 'number' && Number.isFinite(value)) out[key] = clamp(value, -1_000_000, 0xffffffff);
+    if (Object.keys(out).length >= 16) break;
+  }
+  return out;
 }
 
 function normalizeHandle(v: unknown, fallback = 'Guest'): string {
@@ -183,6 +211,7 @@ async function ensureSchema(sql: ReturnType<typeof neon>) {
   await sql`ALTER TABLE runs ADD COLUMN IF NOT EXISTS scope TEXT NOT NULL DEFAULT 'worldwide'`;
   await sql`ALTER TABLE runs ADD COLUMN IF NOT EXISTS region TEXT NOT NULL DEFAULT 'AP-South'`;
   await sql`ALTER TABLE runs ADD COLUMN IF NOT EXISTS team_members JSONB NOT NULL DEFAULT '[]'::jsonb`;
+  await sql`ALTER TABLE runs ADD COLUMN IF NOT EXISTS meta JSONB NOT NULL DEFAULT '{}'::jsonb`;
   await sql`CREATE TABLE IF NOT EXISTS run_signatures (
     sig TEXT PRIMARY KEY,
     run_id BIGINT,
@@ -236,7 +265,7 @@ export default {
 
         const rows = scope === 'regional'
           ? await sql`
-              SELECT id, handle, arena_id, mode, scope, region, team_members, score, waves_cleared, duration_ms, created_at,
+              SELECT id, handle, arena_id, mode, scope, region, team_members, meta, score, waves_cleared, duration_ms, created_at,
                      ROW_NUMBER() OVER (ORDER BY score DESC, duration_ms ASC, created_at DESC, id ASC) AS rank
               FROM runs
               WHERE arena_id = ${arenaId} AND mode = ${mode} AND scope = ${scope} AND region = ${region}
@@ -244,7 +273,7 @@ export default {
               LIMIT ${limit}
             `
           : await sql`
-              SELECT id, handle, arena_id, mode, scope, region, team_members, score, waves_cleared, duration_ms, created_at,
+              SELECT id, handle, arena_id, mode, scope, region, team_members, meta, score, waves_cleared, duration_ms, created_at,
                      ROW_NUMBER() OVER (ORDER BY score DESC, duration_ms ASC, created_at DESC, id ASC) AS rank
               FROM runs
               WHERE arena_id = ${arenaId} AND mode = ${mode} AND scope = ${scope}
@@ -256,6 +285,7 @@ export default {
         const runs = (rows as Array<Record<string, unknown>>).map((r) => ({
           ...r,
           team_members: Array.isArray(r.team_members) ? r.team_members : [],
+          meta: r.meta && typeof r.meta === 'object' && !Array.isArray(r.meta) ? r.meta : {},
           rank: Number(r.rank),
         }));
         return json({ arena_id: arenaId, mode, scope, region, runs }, 200, env, request);
@@ -272,6 +302,7 @@ export default {
         const scope: Scope = isScope(body.scope) ? body.scope : 'worldwide';
         const region: Region = isRegion(body.region) ? body.region : 'AP-South';
         const teamMembers = normalizeTeamMembers(body.team_members);
+        const meta = normalizeMeta(body.meta);
 
         const score = intInRange(body.score, 0, 1_000_000_000);
         const waves = intInRange(body.waves_cleared, 0, 1000);
@@ -303,9 +334,9 @@ export default {
         }
 
         const [run] = await sql`
-          INSERT INTO runs (handle, arena_id, mode, scope, region, team_members, score, waves_cleared, duration_ms)
-          VALUES (${handle}, ${arenaId}, ${mode}, ${scope}, ${region}, ${JSON.stringify(teamMembers)}::jsonb, ${score}, ${waves}, ${duration})
-          RETURNING id, handle, arena_id, mode, scope, region, team_members, score, waves_cleared, duration_ms, created_at
+          INSERT INTO runs (handle, arena_id, mode, scope, region, team_members, meta, score, waves_cleared, duration_ms)
+          VALUES (${handle}, ${arenaId}, ${mode}, ${scope}, ${region}, ${JSON.stringify(teamMembers)}::jsonb, ${JSON.stringify(meta)}::jsonb, ${score}, ${waves}, ${duration})
+          RETURNING id, handle, arena_id, mode, scope, region, team_members, meta, score, waves_cleared, duration_ms, created_at
         ` as Array<Record<string, unknown>>;
 
         // Best-effort: attach run_id to signature.
@@ -339,7 +370,14 @@ export default {
             `;
         const rank = Number((rankRows as any)[0]?.rank ?? 1);
 
-        return json({ run: { ...run, team_members: Array.isArray((run as any).team_members) ? (run as any).team_members : teamMembers, rank } }, 201, env, request);
+        return json({
+          run: {
+            ...run,
+            team_members: Array.isArray((run as any).team_members) ? (run as any).team_members : teamMembers,
+            meta: (run as any).meta && typeof (run as any).meta === 'object' ? (run as any).meta : meta,
+            rank,
+          },
+        }, 201, env, request);
       }
 
       return json({ error: 'Not found' }, 404, env, request);
@@ -382,6 +420,8 @@ export class ArenaRoom {
       region: 'AP-South',
       phase: 'lobby',
       bossPhase: 0,
+      mapSeed: 1337,
+      preset: 'desert',
       players: [],
     };
   }
@@ -397,9 +437,17 @@ export class ArenaRoom {
     const handle = normalizeHandle(url.searchParams.get('handle'), 'Guest');
     const mode = url.searchParams.get('mode') === 'coop' ? 'coop' : 'solo';
 
-    // Lazily initialize room identity from first connection.
+    // Lazily initialize room identity and shared map from the first connection.
+    const isFirstJoiner = this.roomState.players.length === 0;
     this.roomState.code = room;
     this.roomState.region = region;
+    if (isFirstJoiner) {
+      const seedParam = url.searchParams.get('seed');
+      const seedNum = seedParam === null ? NaN : Number(seedParam);
+      this.roomState.mapSeed = Number.isFinite(seedNum) ? clamp(Math.trunc(seedNum), 0, 0xffffffff) : 1337;
+      const presetParam = url.searchParams.get('preset');
+      this.roomState.preset = isPreset(presetParam) ? presetParam : 'desert';
+    }
 
     if (this.roomState.players.length >= 8) {
       return new Response('Room full', { status: 403 });
@@ -420,8 +468,10 @@ export class ArenaRoom {
       yaw: 0,
       pitch: 0,
       hp: 100,
-      weapon: 'pistol',
+      weapon: 'VANGUARD CARBINE',
       ammo: -1,
+      accent: 0x4fd6ff,
+      downed: false,
       ready: false,
       isHost: this.roomState.players.length === 0,
     };
@@ -458,6 +508,8 @@ export class ArenaRoom {
       region: this.roomState.region,
       phase: this.roomState.phase,
       bossPhase: this.roomState.bossPhase,
+      mapSeed: this.roomState.mapSeed,
+      preset: this.roomState.preset,
       players: this.roomState.players.map((p) => ({ ...p })),
     };
   }
@@ -513,6 +565,16 @@ export class ArenaRoom {
     if (!player) return;
 
     switch ((parsed as any).type) {
+      case 'join': {
+        // Handshake mirror for clients that send an explicit join frame after upgrade.
+        // Room seed/preset are authoritative from the first joiner and never overwritten here.
+        const joinHandle = normalizeHandle((parsed as any).handle, player.handle);
+        if (joinHandle !== player.handle) {
+          player.handle = joinHandle;
+          this.markDirty();
+        }
+        break;
+      }
       case 'ready': {
         player.ready = Boolean((parsed as any).ready);
         this.markDirty();
@@ -539,10 +601,11 @@ export class ArenaRoom {
         break;
       }
       case 'event': {
-        // Lightweight broadcast; include sender for client-side filtering if desired.
+        // Lightweight broadcast for synced kills, revives and squad radio chatter.
         const name = asString((parsed as any).name, 48);
         if (!name) break;
-        this.broadcast({ type: 'event', name, from: id, t: Date.now() });
+        const text = asString((parsed as any).text, 160);
+        this.broadcast({ type: 'event', name, from: id, t: Date.now(), ...(text ? { text } : {}) });
         break;
       }
       default: {
@@ -562,6 +625,8 @@ export class ArenaRoom {
     if ('hp' in snap) player.hp = clamp(finite((snap as any).hp, player.hp), 0, 1000);
     if ('weapon' in snap) player.weapon = normalizeWeapon((snap as any).weapon);
     if ('ammo' in snap) player.ammo = clamp(Math.round(finite((snap as any).ammo, player.ammo)), -1, 9999);
+    if ('accent' in snap) player.accent = clamp(Math.round(finite((snap as any).accent, player.accent)), 0, 0xffffff);
+    if ('downed' in snap) player.downed = Boolean((snap as any).downed);
     if ('ready' in snap) player.ready = Boolean((snap as any).ready);
     // isHost/id ignored from client snapshots.
   }

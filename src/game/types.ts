@@ -15,13 +15,15 @@ export const SPRINT_SPEED = 17;
 
 export type Vec2 = { x: number; z: number };
 
-export type WeaponId = 'rifle' | 'shotgun' | 'cannon';
+export type WeaponId = 'rifle' | 'shotgun' | 'plasma' | 'rail' | 'cannon';
 
 export interface WeaponDef {
   id: WeaponId;
   name: string;
-  slot: 1 | 2 | 3;
-  ammo: number; // max/reserve pool cap for pickups reference; -1 infinite
+  shortName: string;
+  slot: 1 | 2 | 3 | 4 | 5;
+  magSize: number; // -1 = infinite
+  reserveMax: number; // -1 = infinite
   fireRate: number; // shots per second
   automatic: boolean;
   damage: number;
@@ -30,60 +32,121 @@ export interface WeaponDef {
   projectileSpeed?: number; // if set, projectile; else hitscan
   explosionRadius?: number;
   knockback: number;
+  reloadTime: number; // seconds; 0 = no reload
   muzzleFlashMs: number;
   screenShake: number;
   color: number;
+  spool?: boolean; // minigun-style spin-up
+  altFire: {
+    name: string;
+    damageMul: number;
+    rateMul: number;
+    spreadMul: number;
+    ammoCost: number;
+    projectileBoost?: number;
+    radiusMul?: number;
+    piercing?: boolean;
+  };
 }
 
 export const WEAPONS: Record<WeaponId, WeaponDef> = {
   rifle: {
     id: 'rifle',
-    name: 'RIFLE',
+    name: 'VANGUARD CARBINE',
+    shortName: 'CARBINE',
     slot: 1,
-    ammo: -1,
-    fireRate: 10,
+    magSize: -1,
+    reserveMax: -1,
+    fireRate: 11,
     automatic: true,
-    damage: 14,
-    spread: 0.012,
+    damage: 15,
+    spread: 0.014,
     knockback: 4,
+    reloadTime: 0,
     muzzleFlashMs: 40,
     screenShake: 0.08,
     color: 0xfff2a8,
+    altFire: { name: 'PRECISION BURST', damageMul: 1.35, rateMul: 0.55, spreadMul: 0.35, ammoCost: 1 },
   },
   shotgun: {
     id: 'shotgun',
-    name: 'SHOTGUN',
+    name: 'TRENCH DOUBLE-BARREL',
+    shortName: 'SHOTGUN',
     slot: 2,
-    ammo: 48,
-    fireRate: 1.25,
+    magSize: 2,
+    reserveMax: 48,
+    fireRate: 1.6,
     automatic: false,
-    damage: 9,
-    pellets: 8,
-    spread: 0.09,
+    damage: 10,
+    pellets: 9,
+    spread: 0.1,
     knockback: 7,
+    reloadTime: 1.15,
     muzzleFlashMs: 70,
     screenShake: 0.22,
     color: 0xffcc66,
+    altFire: { name: 'BOTH BARRELS', damageMul: 2.1, rateMul: 0.6, spreadMul: 0.8, ammoCost: 2 },
+  },
+  plasma: {
+    id: 'plasma',
+    name: 'TWIN PLASMA REPEATER',
+    shortName: 'PLASMA',
+    slot: 3,
+    magSize: 90,
+    reserveMax: 180,
+    fireRate: 15,
+    automatic: true,
+    damage: 8,
+    spread: 0.048,
+    knockback: 2,
+    reloadTime: 1.6,
+    muzzleFlashMs: 35,
+    screenShake: 0.06,
+    color: 0x5ce6ff,
+    spool: true,
+    altFire: { name: 'OVERCHARGE STREAM', damageMul: 1.5, rateMul: 1.4, spreadMul: 0.45, ammoCost: 2 },
+  },
+  rail: {
+    id: 'rail',
+    name: 'LANCE MARKSMAN',
+    shortName: 'RAIL',
+    slot: 4,
+    magSize: 6,
+    reserveMax: 24,
+    fireRate: 1.15,
+    automatic: false,
+    damage: 100,
+    spread: 0.002,
+    knockback: 12,
+    reloadTime: 1.45,
+    muzzleFlashMs: 85,
+    screenShake: 0.26,
+    color: 0xd49aff,
+    altFire: { name: 'PIERCING LANCE', damageMul: 2.0, rateMul: 0.5, spreadMul: 0.3, ammoCost: 2, piercing: true },
   },
   cannon: {
     id: 'cannon',
-    name: 'CANNON',
-    slot: 3,
-    ammo: 12,
-    fireRate: 0.9,
+    name: 'SIEGE LAUNCHER',
+    shortName: 'LAUNCHER',
+    slot: 5,
+    magSize: 4,
+    reserveMax: 12,
+    fireRate: 0.85,
     automatic: false,
-    damage: 80,
+    damage: 95,
     spread: 0.01,
-    projectileSpeed: 38,
-    explosionRadius: 4.5,
+    projectileSpeed: 40,
+    explosionRadius: 5.0,
     knockback: 18,
+    reloadTime: 2.1,
     muzzleFlashMs: 90,
     screenShake: 0.35,
     color: 0xff8a3d,
+    altFire: { name: 'HEAVY WARHEAD', damageMul: 1.8, rateMul: 0.55, spreadMul: 0.5, ammoCost: 2, projectileBoost: 1.15, radiusMul: 1.35 },
   },
 };
 
-export const WEAPON_ORDER: WeaponId[] = ['rifle', 'shotgun', 'cannon'];
+export const WEAPON_ORDER: WeaponId[] = ['rifle', 'shotgun', 'plasma', 'rail', 'cannon'];
 
 export type { EnemyDef, EnemyKind } from './campaign.ts';
 export { ENEMY_DEFS } from './campaign.ts';

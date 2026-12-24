@@ -3,6 +3,7 @@
 export class Input {
   readonly keys = new Set<string>();
   mouseDown = false;
+  altMouseDown = false;
   private mouseJustPressed = false;
   private wheelDelta = 0;
   pointerLocked = false;
@@ -49,6 +50,7 @@ export class Input {
     this.keys.clear();
     this.justPressedKeys.clear();
     this.mouseDown = false;
+    this.altMouseDown = false;
     this.mouseJustPressed = false;
     this.pendingLookX = 0;
     this.pendingLookY = 0;
@@ -59,6 +61,7 @@ export class Input {
     this.pointerLocked = document.pointerLockElement === this.canvas;
     if (!this.pointerLocked) {
       this.mouseDown = false;
+      this.altMouseDown = false;
       this.mouseJustPressed = false;
     }
     this.onLockChange(this.pointerLocked);
@@ -85,11 +88,17 @@ export class Input {
   }
 
   private onMouseDown(e: MouseEvent): void {
+    const target = e.target instanceof Element ? e.target : null;
+    const inOverlay = !!target && (target.tagName === 'BUTTON' || !!target.closest('.overlay'));
+    if (e.button === 2) {
+      if (inOverlay) return;
+      this.altMouseDown = true;
+      return;
+    }
     if (e.button !== 0) return;
 
     // Don't fire when clicking an overlay button.
-    const target = e.target as HTMLElement | null;
-    if (target && (target.tagName === 'BUTTON' || target.closest('.overlay'))) return;
+    if (inOverlay) return;
 
     if (!this.pointerLocked) {
       this.requestLock();
@@ -106,6 +115,7 @@ export class Input {
 
   private onMouseUp(e: MouseEvent): void {
     if (e.button === 0) this.mouseDown = false;
+    if (e.button === 2) this.altMouseDown = false;
   }
 
   private onMouseMove(e: MouseEvent): void {
@@ -129,6 +139,10 @@ export class Input {
     this.mouseJustPressed = false;
   }
 
+  wantsAltFire(): boolean {
+    return this.altMouseDown || this.keys.has('KeyE');
+  }
+
   consumeJustPressed(code: string): boolean {
     if (this.justPressedKeys.has(code)) {
       this.justPressedKeys.delete(code);
@@ -140,7 +154,9 @@ export class Input {
   consumeWeaponSwitch(current: WeaponId): WeaponId | null {
     if (this.consumeJustPressed('Digit1') || this.consumeJustPressed('Numpad1')) return 'rifle';
     if (this.consumeJustPressed('Digit2') || this.consumeJustPressed('Numpad2')) return 'shotgun';
-    if (this.consumeJustPressed('Digit3') || this.consumeJustPressed('Numpad3')) return 'cannon';
+    if (this.consumeJustPressed('Digit3') || this.consumeJustPressed('Numpad3')) return 'plasma';
+    if (this.consumeJustPressed('Digit4') || this.consumeJustPressed('Numpad4')) return 'rail';
+    if (this.consumeJustPressed('Digit5') || this.consumeJustPressed('Numpad5')) return 'cannon';
 
     let next: WeaponId | null = null;
     if (this.wheelDelta !== 0) {
