@@ -1,4 +1,5 @@
-﻿import type { LobbyConfig, LobbyMode, RegionCode, RoomState } from './networking.ts';
+﻿import posthog from 'posthog-js';
+import type { LobbyConfig, LobbyMode, RegionCode, RoomState } from './networking.ts';
 import { accentForHandle } from './squad.ts';
 import { THEMES, resolveTheme, type VisualPreset } from './theme.ts';
 export type { VisualPreset };
@@ -55,9 +56,9 @@ export class Lobby {
 
     this.createBtn.addEventListener('click', () => {
       this.codeInput.value = this.randomRoomCode();
-      this.enter();
+      this.enter('create');
     });
-    this.joinBtn.addEventListener('click', () => this.enter());
+    this.joinBtn.addEventListener('click', () => this.enter('join'));
     const refreshLoadout = () => this.syncLoadout();
     this.handleInput.addEventListener('input', refreshLoadout);
     this.modeSelect.addEventListener('change', refreshLoadout);
@@ -95,7 +96,7 @@ export class Lobby {
     return { handle, region, mode, preset, roomCode, mapSeed, teamName: mode === 'coop' ? `SQUAD-${roomCode}` : undefined };
   }
 
-  private enter(): void {
+  private enter(action: 'create' | 'join'): void {
     this.ready = false;
     this.readyBtn.textContent = 'READY UP';
     this.readyBtn.classList.remove('ready');
@@ -103,6 +104,7 @@ export class Lobby {
     this.lastConfig = config;
     this.codeInput.value = config.roomCode;
     this.setStatus(config.mode === 'coop' ? `Room ${config.roomCode} · ${config.region}` : 'Solo Story selected.');
+    posthog.capture('lobby_entered', { action, mode: config.mode, region: config.region, preset: config.preset });
     this.callbacks.onEnter(config);
   }
 

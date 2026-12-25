@@ -24,3 +24,5 @@ dist-ssr
 *.sw?
 .wrangler/
 worker/.wrangler-dry-run/
+.dev.vars
+.env.local
