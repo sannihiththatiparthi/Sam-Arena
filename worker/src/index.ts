@@ -1,4 +1,5 @@
 ﻿import { neon } from '@neondatabase/serverless';
+import { posthogLog, type PostHogLogEnv } from './posthogLogs';
 
 type Phase = 'lobby' | 'playing' | 'boss' | 'victory' | 'defeat';
 type Mode = 'solo' | 'team';
@@ -6,7 +7,7 @@ type Scope = 'regional' | 'worldwide';
 type Region = 'AP-South' | 'US-East' | 'EU-West';
 type Preset = 'desert' | 'foundry' | 'horror';
 
-export interface Env {
+export interface Env extends PostHogLogEnv {
   DATABASE_URL: string;
   ALLOWED_ORIGIN?: string;
   ARENA_ROOMS: DurableObjectNamespace;
@@ -220,7 +221,7 @@ async function ensureSchema(sql: ReturnType<typeof neon>) {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
     // WebSocket room endpoint. Upgrade is forwarded to a Durable Object keyed by room+region.
@@ -330,6 +331,7 @@ export default {
           RETURNING sig
         `;
         if ((sigRows as unknown[]).length === 0) {
+          posthogLog(env, ctx, request.url, 'warn', 'duplicate run rejected', { mode, scope, region });
           return json({ error: 'duplicate_run' }, 409, env, request);
         }
 
@@ -369,6 +371,7 @@ export default {
                 )
             `;
         const rank = Number((rankRows as any)[0]?.rank ?? 1);
+        posthogLog(env, ctx, request.url, 'info', 'run saved to leaderboard', { mode, scope, region, waves_cleared: waves, rank });
 
         return json({
           run: {
@@ -386,6 +389,10 @@ export default {
       const message = err instanceof Error ? err.message : '';
       // If schema creation fails due to permissions/race in a restricted DB, still don't leak details.
       void message;
+      posthogLog(env, ctx, request.url, 'error', 'api database request failed', {
+        method: request.method,
+        error_type: err instanceof Error ? err.name : 'unknown',
+      });
       return json({ error: 'Database error' }, 500, env, request);
     }
   },
@@ -450,6 +457,7 @@ export class ArenaRoom {
     }
 
     if (this.roomState.players.length >= 8) {
+      posthogLog(this.env, this.state, request.url, 'warn', 'room join rejected: room full', { region });
       return new Response('Room full', { status: 403 });
     }
 
@@ -490,6 +498,12 @@ export class ArenaRoom {
     });
     server.addEventListener('error', () => {
       this.onClose(id);
+    });
+
+    posthogLog(this.env, this.state, request.url, 'info', 'player joined room', {
+      region,
+      mode,
+      player_count: this.roomState.players.length,
     });
 
     // Send welcome to joiner, then broadcast full state.

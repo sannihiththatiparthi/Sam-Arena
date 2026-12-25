@@ -1,4 +1,5 @@
-﻿import * as THREE from 'three';
+﻿import posthog from 'posthog-js';
+import * as THREE from 'three';
 import {
   fetchLeaderboard,
   submitRun,
@@ -125,6 +126,8 @@ export class Game {
   private runStartTime = performance.now();
   private lastBossPhase = 0;
   private campaignMode: 'solo' | 'coop' = 'solo';
+  private runMode: 'solo' | 'coop' = 'solo';
+  private coopJoinTracked = false;
   private matchMode: LeaderboardMode = 'solo';
   private lobbyConfig: LobbyConfig | null = null;
   private readonly rewardedChapters = new Set<number>();
@@ -160,6 +163,7 @@ export class Game {
 
     this.hud.bindStart(() => this.beginSoloStory());
     this.hud.bindLobby(() => {
+      posthog.capture('lobby_opened');
       this.ensureAudio();
       this.lobby.show();
     });
@@ -406,12 +410,45 @@ export class Game {
   }
 
   private startGame(): void {
+    if (this.state === 'paused') this.captureRunAbandoned();
     this.reset();
     this.state = 'playing';
+    this.captureRunStarted('new');
     this.hud.showPlaying();
     this.quips.say('start', true);
     const btn = document.getElementById('start-btn');
     if (btn) btn.textContent = 'SOLO STORY';
+  }
+
+  private captureRunStarted(trigger: 'new' | 'restart'): void {
+    this.runMode = this.campaignMode;
+    posthog.capture('run_started', { mode: this.runMode, preset: this.world.map.preset, trigger });
+  }
+
+  private captureRunCompleted(outcome: 'victory' | 'defeat'): void {
+    const s = this.stats.summary();
+    posthog.capture('run_completed', {
+      outcome,
+      mode: this.runMode,
+      preset: this.world.map.preset,
+      score: this.score,
+      waves_reached: this.waves.wave,
+      duration_ms: Math.max(0, Math.round(performance.now() - this.runStartTime)),
+      kills: s.kills,
+      crits: s.crits,
+      revives: s.revives,
+      bosses: s.bosses,
+      adaptive_tier: s.adaptiveTier,
+    });
+  }
+
+  private captureRunAbandoned(): void {
+    posthog.capture('run_abandoned', {
+      mode: this.runMode,
+      score: this.score,
+      waves_reached: this.waves.wave,
+      duration_ms: Math.max(0, Math.round(performance.now() - this.runStartTime)),
+    });
   }
 
   private reset(): void {
@@ -779,6 +816,7 @@ export class Game {
     this.reviveStatus = status;
     if (status.completedHandle) {
       this.stats.recordRevive();
+      posthog.capture('squadmate_revived', { wave: this.waves.wave });
       this.audio.playRevive();
       this.quips.say('revive');
       this.hud.showPickup(`REVIVED ${status.completedHandle}`);
@@ -1081,6 +1119,7 @@ export class Game {
   private killPlayer(): void {
     if (this.state !== 'playing') return;
     this.state = 'dead';
+    this.captureRunCompleted('defeat');
     this.deadTimer = 1.0;
     this.quips.say('downed', true);
     this.hud.showDeath(this.waves.wave, this.score, this.deadTimer, this.stats.summary());
@@ -1095,6 +1134,7 @@ export class Game {
       this.coop.broadcastEvent('run_start');
     }
     this.state = 'playing';
+    this.captureRunStarted('restart');
     this.hud.showPlaying();
     this.input.requestLock();
   }
@@ -1150,6 +1190,7 @@ export class Game {
   private onBossKilled(kill: BossKill): void {
     if (!this.waveInfo?.boss || this.waveInfo.boss !== kill.kind) return;
     this.stats.recordBoss();
+    posthog.capture('boss_defeated', { boss: kill.kind, wave: this.waves.wave, mode: this.runMode });
     this.quips.say('boss_kill', true);
     if (kill.kind === 'pharaoh_dreadnought') {
       if (!this.hasPowerup) {
@@ -1165,13 +1206,16 @@ export class Game {
   private victory(): void {
     if (this.state !== 'playing') return;
     this.state = 'victory';
+    this.captureRunCompleted('victory');
     this.quips.say('victory', true);
     this.hud.showVictory(this.waves.wave, this.score, this.stats.summary());
     if (document.pointerLockElement) document.exitPointerLock();
   }
 
   private async submitResults(outcome: 'victory' | 'defeat'): Promise<void> {
-    void outcome;
+    const runMode = this.runMode;
+    let acceptedCount = 0;
+    let failedCount = 0;
     const region = (localStorage.getItem('sam-arena-region') as RegionCode | null) ?? 'AP-South';
     const handle = localStorage.getItem('sam-arena-handle') ?? 'Guest';
     let storedTeam: string[] = [];
@@ -1211,8 +1255,9 @@ export class Game {
       const scopes: LeaderboardScope[] = ['regional', 'worldwide'];
       for (const scope of scopes) {
         try {
-          await submitRun({ ...base, mode, scope, region, team_members: members });
+          if (await submitRun({ ...base, mode, scope, region, team_members: members })) acceptedCount++;
         } catch {
+          failedCount++;
           // Duplicate/API failures still fall through to a board refresh.
         }
         try {
@@ -1223,6 +1268,17 @@ export class Game {
         }
       }
     }
+    posthog.capture('leaderboard_submission_completed', {
+      outcome,
+      mode: runMode,
+      region,
+      accepted_count: acceptedCount,
+      failed_count: failedCount,
+    });
+    posthog.logger[failedCount > 0 ? 'warn' : 'info']('leaderboard submission finished', {
+      accepted_count: acceptedCount,
+      failed_count: failedCount,
+    });
   }
 
   private sanitizePlayerState(): void {
@@ -1259,6 +1315,7 @@ export class Game {
   private applyChapterRewards(chapter: number): void {
     if (this.rewardedChapters.has(chapter)) return;
     this.rewardedChapters.add(chapter);
+    posthog.capture('chapter_reached', { chapter, wave: this.waves.wave, mode: this.runMode });
     const rewards = rewardsForChapter(chapter);
     const chapterDef = CHAPTERS[Math.max(0, Math.min(CHAPTERS.length - 1, chapter - 1))];
     if (rewards.weapon && this.weapons.unlock(rewards.weapon)) {
@@ -1281,6 +1338,7 @@ export class Game {
   private enterLobby(config: LobbyConfig): void {
     this.ensureAudio();
     this.lobbyConfig = config;
+    this.coopJoinTracked = false;
     this.accent = accentForHandle(config.handle);
     this.quips.callsign = squadCallsign(config.handle);
     localStorage.setItem('sam-arena-handle', config.handle);
@@ -1307,6 +1365,13 @@ export class Game {
     const useCoop = config.mode === 'coop' && this.coop.status === 'connected' && this.coop.selfId !== '';
     this.campaignMode = useCoop ? 'coop' : 'solo';
     this.matchMode = useCoop ? 'team' : 'solo';
+    posthog.capture('lobby_launched', {
+      requested_mode: config.mode,
+      mode: this.campaignMode,
+      region: config.region,
+      preset: config.preset,
+      player_count: useCoop ? this.coop.roomState?.players.length ?? 1 : 1,
+    });
     if (useCoop && this.coop.roomState) {
       this.applyRoomMap(this.coop.roomState);
       this.coop.setPhase('playing', 0);
@@ -1324,6 +1389,7 @@ export class Game {
   }
 
   private returnToMenu(): void {
+    if (this.state === 'paused') this.captureRunAbandoned();
     this.coop.disconnect();
     this.campaignMode = 'solo';
     this.matchMode = 'solo';
@@ -1337,6 +1403,10 @@ export class Game {
   }
 
   private onRoomState(state: RoomState): void {
+    if (!this.coopJoinTracked && this.coop.selfId) {
+      this.coopJoinTracked = true;
+      posthog.capture('coop_room_joined', { region: state.region, player_count: state.players.length });
+    }
     this.applyRoomMap(state);
     this.lobby.setRoom(state, this.coop.selfId);
     this.ghosts.update(state.players, this.coop.selfId);
@@ -1368,6 +1438,8 @@ export class Game {
     } else if (status === 'connected') {
       this.lobby.setStatus('Connected. Mark READY, then LAUNCH when the squad is set.');
     } else if ((status === 'error' || status === 'offline') && this.lobbyConfig?.mode === 'coop' && this.state !== 'playing') {
+      posthog.capture('coop_connection_failed', { region: this.lobbyConfig.region });
+      posthog.logger.warn('co-op connection failed, falling back to solo', { region: this.lobbyConfig.region });
       this.coop.disconnect();
       this.campaignMode = 'solo';
       this.matchMode = 'solo';
