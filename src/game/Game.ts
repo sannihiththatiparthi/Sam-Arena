@@ -1,4 +1,5 @@
 ﻿import * as THREE from 'three';
+import posthog from 'posthog-js';
 import {
   fetchLeaderboard,
   submitRun,
@@ -162,6 +163,7 @@ export class Game {
     this.hud.bindLobby(() => {
       this.ensureAudio();
       this.lobby.show();
+      posthog.capture('lobby_opened');
     });
     this.hud.bindDeathRestart(() => this.restartRun());
     this.hud.bindVictoryRestart(() => this.restartRun());
@@ -382,6 +384,7 @@ export class Game {
       // Esc/unlock: show resume overlay and pause the simulation until clicked again.
       if (this.state === 'playing') {
         this.state = 'paused';
+        posthog.capture('run_paused', this.runProperties());
         this.hud.showMenu();
         const btn = document.getElementById('start-btn');
         if (btn) btn.textContent = 'CLICK TO RESUME';
@@ -408,6 +411,7 @@ export class Game {
   private startGame(): void {
     this.reset();
     this.state = 'playing';
+    posthog.capture('run_started', { ...this.runProperties(), trigger: 'start' });
     this.hud.showPlaying();
     this.quips.say('start', true);
     const btn = document.getElementById('start-btn');
@@ -779,6 +783,7 @@ export class Game {
     this.reviveStatus = status;
     if (status.completedHandle) {
       this.stats.recordRevive();
+      posthog.capture('coop_teammate_revived', this.runProperties());
       this.audio.playRevive();
       this.quips.say('revive');
       this.hud.showPickup(`REVIVED ${status.completedHandle}`);
@@ -1081,6 +1086,7 @@ export class Game {
   private killPlayer(): void {
     if (this.state !== 'playing') return;
     this.state = 'dead';
+    posthog.capture('run_defeated', this.runResultProperties());
     this.deadTimer = 1.0;
     this.quips.say('downed', true);
     this.hud.showDeath(this.waves.wave, this.score, this.deadTimer, this.stats.summary());
@@ -1095,6 +1101,7 @@ export class Game {
       this.coop.broadcastEvent('run_start');
     }
     this.state = 'playing';
+    posthog.capture('run_started', { ...this.runProperties(), trigger: 'restart' });
     this.hud.showPlaying();
     this.input.requestLock();
   }
@@ -1150,6 +1157,7 @@ export class Game {
   private onBossKilled(kill: BossKill): void {
     if (!this.waveInfo?.boss || this.waveInfo.boss !== kill.kind) return;
     this.stats.recordBoss();
+    posthog.capture('boss_defeated', { ...this.runProperties(), boss_kind: kill.kind });
     this.quips.say('boss_kill', true);
     if (kill.kind === 'pharaoh_dreadnought') {
       if (!this.hasPowerup) {
@@ -1165,13 +1173,13 @@ export class Game {
   private victory(): void {
     if (this.state !== 'playing') return;
     this.state = 'victory';
+    posthog.capture('campaign_completed', this.runResultProperties());
     this.quips.say('victory', true);
     this.hud.showVictory(this.waves.wave, this.score, this.stats.summary());
     if (document.pointerLockElement) document.exitPointerLock();
   }
 
   private async submitResults(outcome: 'victory' | 'defeat'): Promise<void> {
-    void outcome;
     const region = (localStorage.getItem('sam-arena-region') as RegionCode | null) ?? 'AP-South';
     const handle = localStorage.getItem('sam-arena-handle') ?? 'Guest';
     let storedTeam: string[] = [];
@@ -1205,14 +1213,19 @@ export class Game {
       meta,
     };
 
+    let submittedCount = 0;
+    let failedCount = 0;
+
     // Game Over and Victory both show all four boards: Solo/Team × Regional/Worldwide.
     for (const mode of ['solo', 'team'] as const) {
       const members = mode === 'solo' ? [] : team.length ? team : [handle];
       const scopes: LeaderboardScope[] = ['regional', 'worldwide'];
       for (const scope of scopes) {
         try {
-          await submitRun({ ...base, mode, scope, region, team_members: members });
+          // A null result means this exact run was already submitted.
+          if (await submitRun({ ...base, mode, scope, region, team_members: members })) submittedCount += 1;
         } catch {
+          failedCount += 1;
           // Duplicate/API failures still fall through to a board refresh.
         }
         try {
@@ -1223,6 +1236,18 @@ export class Game {
         }
       }
     }
+
+    const submission = {
+      outcome,
+      region,
+      score: base.score,
+      waves_cleared: base.waves_cleared,
+      submitted_count: submittedCount,
+      failed_count: failedCount,
+    };
+    if (submittedCount > 0) posthog.capture('leaderboard_run_submitted', submission);
+    if (failedCount > 0) posthog.capture('leaderboard_run_submit_failed', submission);
+    posthog.logger[failedCount > 0 ? 'warn' : 'info']('leaderboard submission finished', submission);
   }
 
   private sanitizePlayerState(): void {
@@ -1259,6 +1284,7 @@ export class Game {
   private applyChapterRewards(chapter: number): void {
     if (this.rewardedChapters.has(chapter)) return;
     this.rewardedChapters.add(chapter);
+    posthog.capture('chapter_reached', { ...this.runProperties(), chapter });
     const rewards = rewardsForChapter(chapter);
     const chapterDef = CHAPTERS[Math.max(0, Math.min(CHAPTERS.length - 1, chapter - 1))];
     if (rewards.weapon && this.weapons.unlock(rewards.weapon)) {
@@ -1287,6 +1313,7 @@ export class Game {
     localStorage.setItem('sam-arena-region', config.region);
     localStorage.setItem('sam-arena-team', JSON.stringify(config.teamName ? [config.teamName] : []));
     this.lobby.show();
+    posthog.capture('lobby_entered', { mode: config.mode, region: config.region, preset: config.preset });
     if (config.mode === 'coop') {
       this.campaignMode = 'coop';
       this.matchMode = 'team';
@@ -1368,12 +1395,37 @@ export class Game {
     } else if (status === 'connected') {
       this.lobby.setStatus('Connected. Mark READY, then LAUNCH when the squad is set.');
     } else if ((status === 'error' || status === 'offline') && this.lobbyConfig?.mode === 'coop' && this.state !== 'playing') {
+      posthog.capture('coop_room_connection_failed', { region: this.lobbyConfig.region, status });
+      posthog.logger.warn('co-op room connection failed', { region: this.lobbyConfig.region, status });
       this.coop.disconnect();
       this.campaignMode = 'solo';
       this.matchMode = 'solo';
       this.lobby.setRoom(null, '');
       this.lobby.setStatus(`${message ?? 'Room unavailable'} — Solo Story fallback ready.`);
     }
+  }
+
+  private runProperties() {
+    return {
+      campaign_mode: this.campaignMode,
+      preset: this.world.map.preset,
+      chapter: this.waveInfo?.chapter ?? 1,
+      wave: this.waves.wave,
+      score: this.score,
+    };
+  }
+
+  private runResultProperties() {
+    const summary = this.stats.summary();
+    return {
+      ...this.runProperties(),
+      duration_ms: summary.durationMs,
+      kills: summary.kills,
+      accuracy: summary.accuracy,
+      damage_taken: summary.damageTaken,
+      bosses: summary.bosses,
+      revives: summary.revives,
+    };
   }
 
   private syncHud(): void {

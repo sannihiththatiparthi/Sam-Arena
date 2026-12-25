@@ -1,4 +1,5 @@
-﻿import type { LeaderboardScope, RegionCode } from '../api/leaderboard.ts';
+﻿import posthog from 'posthog-js';
+import type { LeaderboardScope, RegionCode } from '../api/leaderboard.ts';
 import type { VisualPreset } from './theme.ts';
 
 export type { LeaderboardScope, RegionCode, VisualPreset };
@@ -169,6 +170,10 @@ export class CoopClient {
       }
       if (msg.type === 'welcome') {
         this.clearWelcomeTimer();
+        // selfId survives reconnects, so this only counts the first welcome.
+        if (!this._selfId) {
+          posthog.capture('coop_room_joined', { region, preset, player_count: msg.state.players.length });
+        }
         this._selfId = msg.id;
         this._roomState = msg.state;
         this.onState?.(this._roomState);
