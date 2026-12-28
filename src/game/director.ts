@@ -20,6 +20,12 @@ export interface DirectorOutput {
   ttk: number;
   damageTaken: number;
   band: number;
+  /** Smoothed movement speed in arena units/sec. */
+  mobility: number;
+  /** Fraction of sampled time spent holding cover. */
+  coverShare: number;
+  /** Kills observed in the rolling window. */
+  kills: number;
 }
 
 /** Rolling playstyle metrics with hysteresis + cooldowns so waves shift gradually. */
@@ -112,7 +118,8 @@ export class AdaptiveDirector {
     if (this.band === 2) hazards.push(rushRatio > 0.6 ? 'sand_vortex' : 'pulse_beacon');
     else if (this.band === 1 && accuracy > 0.45) hazards.push('ember_rain');
 
-    return { intensity, pressure, hazards, rushRatio, accuracy, ttk, damageTaken, band: this.band };
+    const coverShare = clamp(agg.coverTime / Math.max(0.1, agg.elapsed), 0, 1);
+    return { intensity, pressure, hazards, rushRatio, accuracy, ttk, damageTaken, band: this.band, mobility, coverShare, kills: agg.kills };
   }
 
   metadata(): Record<string, number | string> {

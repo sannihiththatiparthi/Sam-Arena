@@ -11,50 +11,116 @@
       <canvas id="game-canvas"></canvas>
       <div id="fx-bloom" class="fx-bloom"></div>
       <div id="fx-vignette" class="fx-vignette"></div>
+      <div id="fx-grain" class="fx-grain"></div>
 
       <div id="hud" class="hud hidden">
+        <!-- Directional damage indicators (rotated pips around screen center) -->
+        <div id="damage-dirs" class="damage-dirs" aria-hidden="true"></div>
+
         <div class="hud-top">
-          <div class="hud-block">
-            <div class="hud-label">HEALTH</div>
-            <div id="hud-hp" class="hud-value hp">100</div>
-            <div class="hp-bar"><div id="hud-hp-fill" class="hp-fill"></div></div>
-            <div id="hud-chapter" class="hud-note">CH 1 · FIRST LIGHT</div>
+          <!-- Left: angled vitals bars -->
+          <div class="hud-block vitals">
+            <div class="vital-row hp" id="hud-hp-row">
+              <span class="vital-key">HP</span>
+              <div class="bar hp-bar"><div id="hud-hp-fill" class="hp-fill"></div></div>
+              <span id="hud-hp" class="hud-value hp">100</span>
+            </div>
+            <div class="vital-row shield" id="hud-shield-row">
+              <span class="vital-key">SH</span>
+              <div class="bar shield-bar"><div id="hud-shield-fill" class="shield-fill"></div></div>
+              <span id="hud-shield" class="hud-value shield">0</span>
+            </div>
+            <div class="vital-row stamina" id="hud-stamina-row">
+              <span class="vital-key">ST</span>
+              <div class="bar stamina-bar"><div id="hud-stamina-fill" class="stamina-fill"></div></div>
+              <span id="hud-stamina" class="hud-value stamina">100</span>
+            </div>
+            <div id="hud-chapter" class="hud-note chapter">CH 1 · FIRST LIGHT</div>
             <div id="hud-powerup" class="hud-note powerup"></div>
           </div>
+
+          <!-- Center: compass strip + wave / score -->
           <div class="hud-block center">
-            <div class="hud-label">WAVE</div>
-            <div id="hud-wave" class="hud-value">1</div>
-            <div class="hud-sub">SCORE <span id="hud-score">0</span></div>
+            <div class="compass-wrap">
+              <div id="compass" class="compass" aria-hidden="true">
+                <div id="compass-strip" class="compass-strip"></div>
+                <div id="compass-threats" class="compass-threats"></div>
+                <div class="compass-needle"></div>
+              </div>
+              <div class="compass-readout">
+                <span class="compass-readout-label">HDG</span>
+                <span id="compass-heading" class="compass-heading">000</span>
+              </div>
+            </div>
+            <div class="wave-row">
+              <div class="wave-cell">
+                <div class="hud-label">WAVE</div>
+                <div id="hud-wave" class="hud-value">1</div>
+              </div>
+              <div class="wave-divider"></div>
+              <div class="wave-cell">
+                <div class="hud-label">SCORE</div>
+                <div id="hud-score" class="hud-value score">0</div>
+              </div>
+            </div>
             <div id="hud-boss-phase" class="hud-note boss"></div>
-            <div id="hud-director" class="hud-note director"></div>
           </div>
-          <div class="hud-block right">
-            <div class="hud-label">WEAPON</div>
-            <div id="hud-weapon" class="hud-value weapon">CARBINE</div>
-            <div class="hud-sub">AMMO <span id="hud-ammo">∞</span> <span id="hud-reload" class="reload"></span></div>
+
+          <!-- Right: weapon + diegetic ammo ring -->
+          <div class="hud-block right weapon-cluster">
+            <div class="weapon-head">
+              <span class="hud-label">WEAPON</span>
+              <span id="hud-weapon" class="hud-value weapon">CARBINE</span>
+            </div>
+            <div class="ammo-deck">
+              <div class="ammo-ring" id="ammo-ring">
+                <svg viewBox="0 0 72 72" class="reload-arc" aria-hidden="true">
+                  <circle class="arc-bg" cx="36" cy="36" r="31"></circle>
+                  <circle id="reload-arc-fill" class="arc-fill" cx="36" cy="36" r="31"></circle>
+                </svg>
+                <div class="ammo-core">
+                  <span id="hud-ammo" class="ammo-count">∞</span>
+                  <span id="hud-reserve" class="ammo-reserve">/ ∞</span>
+                </div>
+              </div>
+              <div class="ammo-side">
+                <div id="hud-reload" class="reload"></div>
+                <div class="spool" id="hud-spool">
+                  <span class="spool-label">SPOOL</span>
+                  <div class="spool-track"><div id="hud-spool-fill" class="spool-fill"></div></div>
+                </div>
+                <div id="hud-director" class="hud-note director"></div>
+              </div>
+            </div>
             <div id="hud-skills" class="hud-note skills">DASH — · SWIFT — · AMMO — · BLAST — · VITAL —</div>
           </div>
         </div>
 
+        <!-- Segmented boss / shield bar -->
         <div id="hud-boss-bar" class="boss-bar hidden">
           <div class="boss-bar-head">
             <span id="boss-name">BOSS</span>
             <span id="boss-meta"></span>
           </div>
           <div class="boss-track">
-            <div id="boss-hp-fill" class="boss-hp-fill"></div>
             <div id="boss-shield-fill" class="boss-shield-fill"></div>
+            <div id="boss-hp-fill" class="boss-hp-fill"></div>
+            <div class="boss-segments" aria-hidden="true"></div>
           </div>
         </div>
 
+        <!-- Co-op squad / revive cards -->
         <div id="hud-squad" class="squad-panel hidden"></div>
 
+        <!-- Radio quips -->
         <div id="hud-radio" class="radio-box">
+          <span class="radio-dot" aria-hidden="true"></span>
           <span id="radio-callsign" class="radio-callsign">RADIO</span>
           <span id="radio-line" class="radio-line"></span>
           <button id="radio-mute-btn" class="radio-mute" title="Toggle radio quips (V)">RADIO: ON</button>
         </div>
 
+        <!-- Crosshair + hitmarker -->
         <div id="crosshair" class="crosshair">
           <span></span><span></span><span></span><span></span>
         </div>
@@ -62,23 +128,47 @@
           <span></span><span></span><span></span><span></span>
         </div>
 
+        <!-- Bottom strip: telemetry, pickup toast, weapon wheel -->
         <div class="hud-bottom">
-          <div class="weapon-slots">
-            <div class="slot" data-slot="1"><span class="slot-key">1</span>CARBINE</div>
-            <div class="slot" data-slot="2"><span class="slot-key">2</span>SHOTGUN</div>
-            <div class="slot" data-slot="3"><span class="slot-key">3</span>PLASMA</div>
-            <div class="slot" data-slot="4"><span class="slot-key">4</span>RAIL</div>
-            <div class="slot" data-slot="5"><span class="slot-key">5</span>LAUNCHER</div>
+          <div class="bottom-center">
+            <div id="pickup-toast" class="pickup-toast"></div>
+            <div class="weapon-slots">
+              <div class="slot" data-slot="1"><span class="slot-key">1</span><span class="slot-name">CARBINE</span><i class="slot-dot"></i></div>
+              <div class="slot" data-slot="2"><span class="slot-key">2</span><span class="slot-name">SHOTGUN</span><i class="slot-dot"></i></div>
+              <div class="slot" data-slot="3"><span class="slot-key">3</span><span class="slot-name">PLASMA</span><i class="slot-dot"></i></div>
+              <div class="slot" data-slot="4"><span class="slot-key">4</span><span class="slot-name">RAIL</span><i class="slot-dot"></i></div>
+              <div class="slot" data-slot="5"><span class="slot-key">5</span><span class="slot-name">LAUNCHER</span><i class="slot-dot"></i></div>
+            </div>
           </div>
-          <div id="pickup-toast" class="pickup-toast"></div>
+          <div id="hud-telemetry" class="telemetry" aria-label="Playstyle director telemetry">
+            <div class="telemetry-title"><span class="telemetry-led"></span>DIRECTOR · TELEMETRY</div>
+            <div class="telemetry-row"><span class="tm-key">MOVE</span><div class="tm-track"><div id="tm-move" class="tm-fill move"></div></div><span id="tm-move-val" class="tm-val">0.0</span></div>
+            <div class="telemetry-row"><span class="tm-key">COVER</span><div class="tm-track"><div id="tm-cover" class="tm-fill cover"></div></div><span id="tm-cover-val" class="tm-val">0%</span></div>
+            <div class="telemetry-row"><span class="tm-key">ACC</span><div class="tm-track"><div id="tm-acc" class="tm-fill acc"></div></div><span id="tm-acc-val" class="tm-val">0%</span></div>
+            <div class="telemetry-row"><span class="tm-key">DMG</span><div class="tm-track"><div id="tm-dmg" class="tm-fill dmg"></div></div><span id="tm-dmg-val" class="tm-val">0</span></div>
+            <div class="telemetry-row"><span class="tm-key">TTK</span><div class="tm-track"><div id="tm-ttk" class="tm-fill ttk"></div></div><span id="tm-ttk-val" class="tm-val">—</span></div>
+          </div>
         </div>
       </div>
 
+      <!-- Title / pause overlay -->
       <div id="overlay" class="overlay">
-        <div class="panel">
+        <div class="panel title-panel">
           <p class="eyebrow">13-CHAPTER VANGUARD CAMPAIGN</p>
           <h1>SAM ARENA</h1>
           <p class="tagline">Three acts, five guns, one very loud opinion about monsters.</p>
+          <div class="act-ribbon" aria-hidden="true">
+            <span class="act-chip desert">ACT I · SUN-SCORCHED RUINS</span>
+            <span class="act-chip foundry">ACT II · ORBITAL FOUNDRY</span>
+            <span class="act-chip horror">ACT III · ASH CATACOMBS</span>
+          </div>
+          <div class="loadout-strip" aria-hidden="true">
+            <span><i>1</i>CARBINE</span>
+            <span><i>2</i>SHOTGUN</span>
+            <span><i>3</i>PLASMA</span>
+            <span><i>4</i>RAIL</span>
+            <span><i>5</i>LAUNCHER</span>
+          </div>
           <div class="controls">
             <div><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> Move &nbsp; <kbd>Space</kbd> Jump</div>
             <div><kbd>Mouse</kbd> Aim &nbsp; <kbd>Click</kbd> Fire &nbsp; <kbd>RMB</kbd>/<kbd>E</kbd> Alt-Fire</div>
@@ -97,10 +187,11 @@
             <label>MUSIC <input id="vol-music" type="range" min="0" max="100" value="42" /></label>
             <button id="audio-mute-btn" class="secondary-btn compact">AUDIO: ON</button>
           </div>
-          <p class="hint">Pointer lock required for mouse look. Press Esc to release.</p>
+          <p class="hint">Sprinting lowers your weapon. Pulling the trigger cancels the sprint and raises it to fire. Pointer lock required for mouse look; press Esc to release.</p>
         </div>
       </div>
 
+      <!-- Lobby overlay -->
       <div id="lobby-overlay" class="overlay lobby hidden">
         <div class="panel lobby-panel">
           <p class="eyebrow">PREPARE YOUR RUN</p>
@@ -145,6 +236,7 @@
         </div>
       </div>
 
+      <!-- Death summary overlay -->
       <div id="death-overlay" class="overlay death hidden">
         <div class="panel result-panel">
           <p class="eyebrow danger">YOU ARE DOWN</p>
@@ -162,6 +254,7 @@
         </div>
       </div>
 
+      <!-- Victory summary overlay -->
       <div id="victory-overlay" class="overlay victory hidden">
         <div class="panel result-panel">
           <p class="eyebrow">SUN-ENGINE SILENCED</p>

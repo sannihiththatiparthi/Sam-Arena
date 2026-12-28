@@ -4,14 +4,13 @@ import {
   submitRun,
   type GameMode as LeaderboardMode,
   type RunMetadata,
-  type LeaderboardScope,
   type RegionCode,
 } from '../api/leaderboard.ts';
 import { AudioManager, type MusicMode } from './audio.ts';
 import { Effects } from './effects.ts';
 import { EnemyManager, type BossKill, type DamageInfo, type EnemyCue } from './enemies.ts';
 import { GhostManager } from './ghosts.ts';
-import { HUD } from './hud.ts';
+import { HUD, type CompassThreat } from './hud.ts';
 import { Input } from './input.ts';
 import { Lobby } from './lobby.ts';
 import { CoopClient, type LobbyConfig, type RoomEvent, type RoomState } from './networking.ts';
@@ -31,6 +30,7 @@ import {
 import {
   FIXED_DT,
   GRAVITY,
+  clamp,
   JUMP_SPEED,
   MAX_FRAME_DT,
   PLAYER_EYE,
@@ -91,6 +91,13 @@ export class Game {
   private onGround = false;
   private hp = 100;
   private maxHp = 100;
+  private shield = 40;
+  private maxShield = 40;
+  private shieldDelay = 0;
+  private stamina = 1;
+  private staminaRegenDelay = 0;
+  private sprintLocked = false;
+  private readonly compassThreats: CompassThreat[] = [];
   private readonly skills = loadSkills();
   private dashCooldown = 0;
   private ammoRegenTimer = 0;
@@ -105,8 +112,7 @@ export class Game {
   private readonly tmpVecB = new THREE.Vector3();
   private readonly tmpDir = new THREE.Vector3();
   private readonly camEuler = new THREE.Euler(0, 0, 0, 'YXZ');
-  private readonly viewOffset = new THREE.Vector3(0.15, -0.12, 0);
-  private readonly muzzleOffset = new THREE.Vector3();
+  // Tracers and rockets originate from the real viewmodel muzzle (sampled at fire time).
   private readonly tracerStart = new THREE.Vector3();
   private readonly tracerEnd = new THREE.Vector3();
   private readonly hitNormal = new THREE.Vector3();
@@ -139,7 +145,7 @@ export class Game {
     this.audio = new AudioManager();
     this.input = new Input(canvas, (locked) => this.onPointerLockChange(locked));
     this.hud = new HUD();
-    this.effects = new Effects(this.world.scene, this.world.camera);
+    this.effects = new Effects(this.world.scene, this.world.camera, (x, z) => this.world.groundHeightAt(x, z));
     this.ghosts = new GhostManager(this.world.scene);
     this.weapons = new WeaponSystem(this.world.camera, this.world.scene, this.audio);
     this.enemies = new EnemyManager(this.world.scene, this.world);
@@ -219,6 +225,11 @@ export class Game {
     this.hud.showMenu();
     this.applyCameraTransform();
 
+    // Opt-in verification handle for local diagnostics (`?debug=1`); inert in normal play.
+    if (new URLSearchParams(window.location.search).has('debug')) {
+      (window as unknown as { __samArena?: Game }).__samArena = this;
+    }
+
     requestAnimationFrame((t) => this.loop(t));
   }
 
@@ -230,6 +241,7 @@ export class Game {
 
   private updateMusic(): void {
     if (!this.audioStarted) return;
+    this.updateAmbienceMix();
     let mode: MusicMode = 'lobby';
     if (this.state === 'playing') {
       if (this.enemies.bossStatus || this.lastBossPhase > 0) mode = 'boss';
@@ -239,6 +251,34 @@ export class Game {
     if (mode === this.lastMusicMode) return;
     this.lastMusicMode = mode;
     this.audio.startMusic(mode);
+  }
+
+  /** Keeps the procedural horror/voice layer reactive to combat pressure and boss dread. */
+  private updateAmbienceMix(): void {
+    let intensity = 0.24;
+    let dread = 0.18;
+    if (this.state === 'playing') {
+      const report = this.directorReport;
+      const boss = this.enemies.bossStatus;
+      const alive = Math.min(1, this.enemies.aliveCount / 14);
+      const hpFrac = this.maxHp > 0 ? clamp(this.hp / this.maxHp, 0, 1) : 1;
+      intensity = 0.3 + report.intensity * 0.3 + alive * 0.22 + (boss ? 0.18 : 0);
+      dread =
+        (this.world.map.preset === 'horror' ? 0.32 : 0.08) +
+        report.intensity * 0.16 +
+        (1 - hpFrac) * 0.18 +
+        (boss ? 0.26 + boss.phase * 0.1 + (1 - boss.hp / Math.max(1, boss.maxHp)) * 0.14 : 0);
+    } else if (this.state === 'dead') {
+      intensity = 0.42;
+      dread = 0.9;
+    } else if (this.state === 'victory') {
+      intensity = 0.25;
+      dread = 0.12;
+    } else if (this.state === 'paused') {
+      intensity = 0.2;
+      dread = 0.3;
+    }
+    this.audio.setAmbience(clamp(intensity, 0, 1), clamp(dread, 0, 1));
   }
 
   private syncTheme(): void {
@@ -332,14 +372,21 @@ export class Game {
       this.hud.setBossPhase(phase);
       this.coop.setPhase('boss', phase);
       this.quips.say('boss_phase', phase >= 3);
+      this.audio.playBossPhaseVoice(phase);
     };
   }
 
   private bindEnemyCues(): void {
+    this.enemies.onEnemySpawn = (kind, _pos, boss) => {
+      this.audio.playEnemySpawnVoice(kind, boss);
+    };
+    this.enemies.onEnemyDeath = (kind, _pos, boss) => {
+      this.audio.playEnemyDeathVoice(kind, boss);
+    };
     this.enemies.onCue = (cue: EnemyCue) => {
       switch (cue.kind) {
         case 'scream':
-          this.audio.playScream();
+          this.audio.playScream(cue.enemy);
           break;
         case 'shield_break':
           this.audio.playArmorCrack();
@@ -359,11 +406,12 @@ export class Game {
           this.hud.showPickup('BOSS PYLON DESTROYED · ARMOR STRIPPED');
           break;
         case 'shot':
+          this.audio.playEnemyShotVoice(cue.enemy);
           break;
       }
     };
     this.enemies.onAreaBlast = (pos, radius) => {
-      this.effects.explosion(pos);
+      this.effects.explosion(pos, radius * 0.8);
       this.audio.playExplosion();
       this.effects.addScreenShake(Math.min(0.4, radius * 0.04));
     };
@@ -422,6 +470,7 @@ export class Game {
     this.rewardedChapters.clear();
     this.director.reset();
     this.directorReport = this.director.evaluate();
+    this.syncDirectorHud();
     this.stats.reset();
     this.quips.reset();
     this.squad.reset();
@@ -432,11 +481,19 @@ export class Game {
     this.world.resetDestructibles();
     this.playerPos.set(0, PLAYER_EYE, 14);
     this.playerVel.set(0, 0, 0);
-    this.yaw = Math.PI;
+    // Face north across the sunken pit toward the main monument at spawn.
+    this.yaw = 0;
     this.pitch = 0;
     this.onGround = false;
     this.maxHp = 100 + 15 * this.skills.vital_core;
     this.hp = this.maxHp;
+    this.maxShield = 40 + 10 * this.skills.vital_core;
+    this.shield = this.maxShield;
+    this.shieldDelay = 0;
+    this.stamina = 1;
+    this.staminaRegenDelay = 0;
+    this.sprintLocked = false;
+    this.compassThreats.length = 0;
     this.dashCooldown = 0;
     this.ammoRegenTimer = 0;
     this.score = 0;
@@ -522,7 +579,10 @@ export class Game {
 
     const dt = frameDt;
     this.hud.update(dt);
-    this.weapons.update(dt, Math.hypot(this.playerVel.x, this.playerVel.z) > 0.5, this.sprinting, this.input.mouseDown);
+    const triggerDown = this.input.mouseDown || this.input.wantsAltFire();
+    this.weapons.update(dt, Math.hypot(this.playerVel.x, this.playerVel.z) > 0.5, this.sprinting, triggerDown);
+    this.syncWeaponHud();
+    this.updateCompass();
     this.hud.setBossStatus(this.state === 'playing' ? this.enemies.bossStatus : null);
     if (this.campaignMode === 'coop') this.hud.setSquad(this.squad.roster, this.reviveStatus);
     else this.hud.setSquad([], null);
@@ -563,6 +623,7 @@ export class Game {
     this.input.beginTick();
     this.spawnGrace = Math.max(0, this.spawnGrace - dt);
     this.dashCooldown = Math.max(0, this.dashCooldown - dt);
+    this.updateShield(dt);
     if (this.overchargeTimer > 0) {
       this.overchargeTimer = Math.max(0, this.overchargeTimer - dt);
       if (this.overchargeTimer === 0 && !this.hasPowerup) this.hud.setPowerup('');
@@ -586,8 +647,70 @@ export class Game {
     this.stats.recordIntensity(this.directorReport.intensity);
     this.waves.setDirectorReport(this.directorReport);
     this.updateMusic();
-    this.hud.setDirector(`DIRECTOR: ${this.directorReport.pressure.toUpperCase()} · ${Math.round(this.directorReport.intensity * 100)}%`);
+    this.syncDirectorHud();
     this.syncHud();
+  }
+
+  /** Recharges the player's energy shield after a short out-of-combat delay. */
+  private updateShield(dt: number): void {
+    if (this.shieldDelay > 0) {
+      this.shieldDelay = Math.max(0, this.shieldDelay - dt);
+      return;
+    }
+    if (this.shield < this.maxShield) {
+      this.shield = Math.min(this.maxShield, this.shield + dt * 16);
+    }
+  }
+
+  private syncDirectorHud(): void {
+    const out = this.directorReport;
+    this.hud.setDirector(`DIRECTOR: ${out.pressure.toUpperCase()} · ${Math.round(out.intensity * 100)}%`);
+    this.hud.setDirectorTelemetry({
+      mobility: out.mobility,
+      coverShare: out.coverShare,
+      accuracy: out.accuracy,
+      damageTaken: out.damageTaken,
+      ttk: out.ttk,
+      hasKills: out.kills > 0,
+    });
+  }
+
+  /** Feeds the compass strip: enemy pips, boss, active hazards and nearby pickups. */
+  private updateCompass(): void {
+    const threats = this.compassThreats;
+    threats.length = 0;
+    const px = this.playerPos.x;
+    const pz = this.playerPos.z;
+    const bearingTo = (x: number, z: number): number => (Math.atan2(x - px, -(z - pz)) * 180) / Math.PI;
+    const show = this.state === 'playing';
+
+    if (show) {
+      for (const e of this.enemies.enemies) {
+        if (!e.active || e.dead) continue;
+        const dx = e.mesh.position.x - px;
+        const dz = e.mesh.position.z - pz;
+        if (dx * dx + dz * dz > 78 * 78) continue;
+        threats.push({ bearing: bearingTo(e.mesh.position.x, e.mesh.position.z), kind: e.def.boss ? 'boss' : 'enemy' });
+      }
+      for (const p of this.enemies.pylons) {
+        if (!p.active) continue;
+        threats.push({ bearing: bearingTo(p.mesh.position.x, p.mesh.position.z), kind: 'objective' });
+      }
+      for (const a of this.enemies.areaDenials) {
+        if (!a.active) continue;
+        threats.push({ bearing: bearingTo(a.x, a.z), kind: 'hazard' });
+      }
+      for (const p of this.pickups.pickups) {
+        if (!p.active) continue;
+        const dx = p.mesh.position.x - px;
+        const dz = p.mesh.position.z - pz;
+        if (dx * dx + dz * dz > 42 * 42) continue;
+        // Only surface the pickups that matter most right now.
+        if (p.kind === 'health' && this.hp / this.maxHp > 0.65) continue;
+        threats.push({ bearing: bearingTo(p.mesh.position.x, p.mesh.position.z), kind: 'pickup' });
+      }
+    }
+    this.hud.setCompass(this.yaw, threats);
   }
 
   private isNearCover(): boolean {
@@ -618,7 +741,14 @@ export class Game {
     const move = this.input.moveAxes();
     const moveX = Number.isFinite(move.x) ? move.x : 0;
     const moveZ = Number.isFinite(move.z) ? move.z : 0;
-    this.sprinting = this.input.wantsSprint() && moveZ < -0.1 && this.onGround;
+    // Pulling the trigger cancels a sprint (the gun is lowered and cannot fire);
+    // while the trigger stays held the player stays out of sprint until released.
+    const triggerHeld = this.input.mouseDown || this.input.justPressedMouse || this.input.wantsAltFire();
+    const wantsSprint = this.input.wantsSprint() && moveZ < -0.1 && this.onGround && !triggerHeld;
+    // Sprint lock-out: once winded, the player must recover some stamina before sprinting again.
+    if (this.stamina <= 0.01) this.sprintLocked = true;
+    else if (this.stamina >= 0.28) this.sprintLocked = false;
+    this.sprinting = wantsSprint && !this.sprintLocked;
     const speed = (this.sprinting ? SPRINT_SPEED : WALK_SPEED) * (1 + this.skills.swiftness * 0.08);
 
     // Convert wish direction from view space into world space.
@@ -635,6 +765,16 @@ export class Game {
     if (wishLen > 0.0001) {
       wishX /= wishLen;
       wishZ /= wishLen;
+    }
+
+    // Sprinting burns stamina; it regenerates after a short recovery beat.
+    if (this.sprinting && wishLen > 0.0001) {
+      this.stamina = Math.max(0, this.stamina - dt * 0.16);
+      this.staminaRegenDelay = 0.55;
+    } else if (this.staminaRegenDelay > 0) {
+      this.staminaRegenDelay = Math.max(0, this.staminaRegenDelay - dt);
+    } else if (this.stamina < 1) {
+      this.stamina = Math.min(1, this.stamina + dt * 0.24);
     }
 
     const targetVx = wishX * speed;
@@ -721,7 +861,12 @@ export class Game {
     const altDown = this.input.wantsAltFire();
     const engagedAlt = altDown && !this.altActive;
     this.altActive = altDown;
-    const result = this.weapons.tryFire(this.input.mouseDown, this.input.justPressedMouse, altDown);
+    // Either mouse button counts as the trigger: pulling it cancels sprint, blocks re-sprint
+    // while held, and buffers the same way during the raise. Edge presses (including quick
+    // clicks that release between ticks) count once so automatic fire never drops them.
+    const triggerDown = this.input.mouseDown || altDown;
+    const triggerJustPressed = this.input.justPressedMouse || engagedAlt;
+    const result = this.weapons.tryFire(triggerDown, triggerJustPressed, altDown);
     if (result.justClickedEmpty) {
       this.audio.playEmpty();
       this.syncWeaponHud();
@@ -732,16 +877,20 @@ export class Game {
     const def = this.weapons.currentState.def;
     this.effects.addScreenShake(def.screenShake * result.screenShakeMul);
 
-    const muzzleWorld = this.weapons.getMuzzleWorldPosition(this.tmpVecA.clone());
+    // The viewmodel is lowered while sprinting and raises before it can fire; sample the
+    // real muzzle transform after syncing the camera to this tick's yaw/pitch so flash,
+    // tracer and rocket origins all agree with the visible weapon.
+    this.applyCameraTransform();
+    const muzzleWorld = this.weapons.getMuzzleWorldPosition(this.tmpVecA);
     this.effects.muzzleFlash(muzzleWorld, def.color);
     if (engagedAlt) this.hud.showPickup(`${def.altFire.name.toUpperCase()} ENGAGED`);
 
     let shot: ShotResult = { hit: false, kill: false, crit: false };
     if (def.id === 'cannon') {
-      this.fireCannon(def.damage * result.damageMul, (def.projectileSpeed ?? 38) * result.projectileSpeedMul, result.radiusMul);
+      this.fireCannon(def.damage * result.damageMul, (def.projectileSpeed ?? 38) * result.projectileSpeedMul, result.radiusMul, muzzleWorld);
       // Rockets only score on impact; count as a "hit" for hitmarker when detonating later.
     } else {
-      shot = this.fireHitscan(def, result);
+      shot = this.fireHitscan(def, result, muzzleWorld);
     }
 
     if (def.id !== 'cannon') {
@@ -757,6 +906,8 @@ export class Game {
       this.stats.recordWeakpoint();
       this.audio.playCrit();
     }
+    // Species-specific pain voice; kills use the separate death callback instead.
+    if (!info.killed) this.audio.playEnemyHitVoice(info.enemy.kind);
     // Shield break audio is driven by the EnemyManager 'shield_break' cue.
     if (!info.killed) return;
     const streak = this.stats.recordKill(info.weakpoint);
@@ -840,7 +991,7 @@ export class Game {
     return out.normalize();
   }
 
-  private fireHitscan(def: { id: WeaponId; damage: number; pellets?: number; spread: number; knockback: number; color: number }, fire: FireResult): ShotResult {
+  private fireHitscan(def: { id: WeaponId; damage: number; pellets?: number; spread: number; knockback: number; color: number }, fire: FireResult, muzzleWorld: THREE.Vector3): ShotResult {
     const pellets = def.pellets ?? 1;
     const damage = def.damage * fire.damageMul * this.damageMultiplier();
     const spread = def.spread * fire.spreadMul;
@@ -870,9 +1021,9 @@ export class Game {
       const enemyDist = enemyHit?.hit ? enemyHit.point.distanceTo(this.tmpVecB) : Infinity;
       const staticDist = staticHit ? staticHit.t : Infinity;
 
-      // Muzzle/tracer start offset near the viewmodel muzzle (reuses scratch vectors).
-      this.muzzleOffset.copy(this.viewOffset).applyEuler(this.camEuler);
-      this.tracerStart.copy(this.tmpVecB).add(this.muzzleOffset);
+      // Hitscan aim is exact along the camera crosshair; the tracer itself leaves from the
+      // actual viewmodel muzzle pose and converges on whatever the crosshair ray hits.
+      this.tracerStart.copy(muzzleWorld);
 
       if (enemyHit?.hit && enemyDist <= staticDist) {
         anyHit = true;
@@ -908,12 +1059,32 @@ export class Game {
     let bestNy = 1;
     let bestNz = 0;
 
-    // Floor
+    // Terrain floor: march against the authoritative terrain height so sunken pits
+    // and raised pads block shots at the right distance. A flat y=0 plane would put
+    // a phantom floor mid-pit and cut hitscan hits off before enemies in the pit.
     if (dir.y < -0.0001) {
-      const t = -origin.y / dir.y;
-      if (t > 0) {
-        bestT = t;
-        bestNx = 0; bestNy = 1; bestNz = 0;
+      const STEP = 1.5;
+      const MAX_FLOOR = 150;
+      let prevT = 0;
+      for (let t = STEP; t <= MAX_FLOOR; t += STEP) {
+        const px = origin.x + dir.x * t;
+        const pz = origin.z + dir.z * t;
+        if (origin.y + dir.y * t <= this.world.groundHeightAt(px, pz)) {
+          // Bisect inside the bracketing interval for a tight impact point.
+          let lo = prevT;
+          let hi = t;
+          for (let k = 0; k < 8; k++) {
+            const mid = (lo + hi) * 0.5;
+            const mx = origin.x + dir.x * mid;
+            const mz = origin.z + dir.z * mid;
+            if (origin.y + dir.y * mid <= this.world.groundHeightAt(mx, mz)) hi = mid;
+            else lo = mid;
+          }
+          bestT = (lo + hi) * 0.5;
+          bestNx = 0; bestNy = 1; bestNz = 0;
+          break;
+        }
+        prevT = t;
       }
     }
 
@@ -991,12 +1162,14 @@ export class Game {
     return { t, nx, ny, nz };
   }
 
-  private fireCannon(damage: number, speed: number, radiusMul = 1): void {
+  private fireCannon(damage: number, speed: number, radiusMul: number, muzzleWorld: THREE.Vector3): void {
     this.world.camera.getWorldPosition(this.tmpVecB);
     this.getAimDirection(this.tmpDir);
-    this.tmpVecB.addScaledVector(this.tmpDir, 0.8);
-    this.tmpVecB.y -= 0.05;
-    this.enemies.spawnProjectileFromPlayer(this.tmpVecB, this.tmpDir, speed, damage * this.damageMultiplier(), radiusMul);
+    // Aim point at a typical combat range along the crosshair ray; the rocket leaves the
+    // real muzzle and converges onto that point instead of flying parallel to the view.
+    this.tmpVecB.addScaledVector(this.tmpDir, 30);
+    this.tmpDir.subVectors(this.tmpVecB, muzzleWorld).normalize();
+    this.enemies.spawnProjectileFromPlayer(muzzleWorld, this.tmpDir, speed, damage * this.damageMultiplier(), radiusMul);
   }
 
   private updateEnemies(dt: number): void {
@@ -1015,10 +1188,9 @@ export class Game {
     });
 
     this.enemies.updatePlayerProjectiles(dt, (pos, damage, radiusMul) => {
-      this.effects.explosion(pos);
-      this.audio.playExplosion();
-
       const radius = (WEAPONS.cannon.explosionRadius ?? 4.5) * radiusMul + this.skills.blast_radius * 0.8;
+      this.effects.explosion(pos, radius);
+      this.audio.playExplosion();
       let hits = 0;
       let kills = 0;
       this.enemies.explodeAt(pos, radius, damage * this.damageMultiplier(), () => {}, (info) => {
@@ -1043,9 +1215,25 @@ export class Game {
 
   private damagePlayer(amount: number, sourceX?: number, sourceZ?: number): void {
     if (this.state !== 'playing') return;
-    this.hp -= amount;
-    this.director.recordDamage(amount);
-    this.stats.recordDamage(amount);
+    const incoming = Math.max(0, amount);
+    if (incoming <= 0) return;
+
+    // Energy shield soaks damage first, then recharges after 4.5s without hits.
+    let remaining = incoming;
+    if (this.shield > 0) {
+      const absorbed = Math.min(this.shield, remaining);
+      this.shield -= absorbed;
+      remaining -= absorbed;
+      if (this.shield <= 0.001) {
+        this.shield = 0;
+        this.audio.playArmorCrack();
+      }
+    }
+    this.shieldDelay = 4.5;
+    this.hp -= remaining;
+
+    this.director.recordDamage(incoming);
+    this.stats.recordDamage(remaining);
     const hpPct = this.hp / this.maxHp;
     if (hpPct <= 0.3 && !this.lowHpQuipActive) {
       this.lowHpQuipActive = true;
@@ -1054,17 +1242,23 @@ export class Game {
       this.lowHpQuipActive = false;
     }
 
-    // Knock the player away from the damage source (touch attacks / spits).
+    // Directional hit feedback + knockback from the damage source.
     if (sourceX !== undefined && sourceZ !== undefined) {
-      let dx = this.playerPos.x - sourceX;
-      let dz = this.playerPos.z - sourceZ;
-      const len = Math.hypot(dx, dz);
+      const srcDx = sourceX - this.playerPos.x;
+      const srcDz = sourceZ - this.playerPos.z;
+      // 0 deg = straight ahead of the camera, +90 deg = to the player's right.
+      const fx = -Math.sin(this.yaw);
+      const fz = -Math.cos(this.yaw);
+      const rx = Math.cos(this.yaw);
+      const rz = -Math.sin(this.yaw);
+      const rel = (Math.atan2(srcDx * rx + srcDz * rz, srcDx * fx + srcDz * fz) * 180) / Math.PI;
+      this.hud.showDamageDirection(rel);
+
+      const len = Math.hypot(srcDx, srcDz);
       if (len > 0.001) {
-        dx /= len;
-        dz /= len;
-        const push = Math.min(4, amount * 0.12);
-        this.playerVel.x += dx * push;
-        this.playerVel.z += dz * push;
+        const push = Math.min(4, incoming * 0.12);
+        this.playerVel.x -= (srcDx / len) * push;
+        this.playerVel.z -= (srcDz / len) * push;
       }
     }
 
@@ -1074,6 +1268,7 @@ export class Game {
     this.syncHud();
     if (this.hp <= 0) {
       this.hp = 0;
+      this.shield = 0;
       this.killPlayer();
     }
   }
@@ -1206,10 +1401,11 @@ export class Game {
     };
 
     // Game Over and Victory both show all four boards: Solo/Team × Regional/Worldwide.
-    for (const mode of ['solo', 'team'] as const) {
+    // The four boards are independent; submit + refresh them in parallel so the
+    // summary does not wait on four sequential API round trips.
+    const boardTasks = (['solo', 'team'] as const).flatMap((mode) => {
       const members = mode === 'solo' ? [] : team.length ? team : [handle];
-      const scopes: LeaderboardScope[] = ['regional', 'worldwide'];
-      for (const scope of scopes) {
+      return (['regional', 'worldwide'] as const).map(async (scope) => {
         try {
           await submitRun({ ...base, mode, scope, region, team_members: members });
         } catch {
@@ -1221,8 +1417,9 @@ export class Game {
         } catch {
           this.hud.setLeaderboard(mode, scope, []);
         }
-      }
-    }
+      });
+    });
+    await Promise.all(boardTasks);
   }
 
   private sanitizePlayerState(): void {
@@ -1232,7 +1429,7 @@ export class Game {
     if (!Number.isFinite(this.playerVel.x) || !Number.isFinite(this.playerVel.y) || !Number.isFinite(this.playerVel.z)) {
       this.playerVel.set(0, 0, 0);
     }
-    if (!Number.isFinite(this.yaw)) this.yaw = Math.PI;
+    if (!Number.isFinite(this.yaw)) this.yaw = 0;
     if (!Number.isFinite(this.pitch)) this.pitch = 0;
     this.pitch = Math.max(-1.35, Math.min(1.35, this.pitch));
     if (!Number.isFinite(this.accumulator) || this.accumulator < 0) this.accumulator = 0;
@@ -1378,6 +1575,8 @@ export class Game {
 
   private syncHud(): void {
     this.hud.setHP(this.hp, this.maxHp);
+    this.hud.setShield(this.shield, this.maxShield);
+    this.hud.setStamina(this.stamina, this.sprinting);
     this.hud.setWave(this.waves.wave);
     this.hud.setScore(this.score);
     this.syncWeaponHud();
@@ -1385,8 +1584,12 @@ export class Game {
 
   private syncWeaponHud(): void {
     const state = this.weapons.currentState;
+    const reloading = state.reloadTimer > 0;
     this.hud.setWeapon(state.def.name, state.ammo);
-    this.hud.setReload(state.reloadTimer > 0 ? `RELOAD ${state.reloadTimer.toFixed(1)}S` : '');
+    this.hud.setReload(reloading
+      ? `RELOAD ${state.reloadTimer.toFixed(1)}S`
+      : state.ammo === 0 && state.reserve === 0 ? 'EMPTY' : '');
+    this.hud.setWeaponMeta(state.reserve, this.weapons.spoolLevel, reloading ? this.weapons.reloadProgress : null);
     this.hud.setActiveSlot(state.def.slot);
     for (const id of WEAPON_ORDER) {
       const s = this.weapons.states[id];

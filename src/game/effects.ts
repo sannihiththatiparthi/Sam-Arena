@@ -1,5 +1,6 @@
 ﻿import * as THREE from 'three';
 import { clamp } from './types.ts';
+import { tex } from './textures.ts';
 
 interface Particle {
   active: boolean;
@@ -15,6 +16,24 @@ interface Particle {
   r: number; g: number; b: number;
 }
 
+interface ScorchDecal {
+  active: boolean;
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  life: number;
+  maxLife: number;
+}
+
+interface Shockwave {
+  active: boolean;
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  life: number;
+  maxLife: number;
+  from: number;
+  to: number;
+}
+
 interface Tracer {
   active: boolean;
   x: number; y: number; z: number;
@@ -28,6 +47,9 @@ interface Tracer {
 
 const MAX_PARTICLES = 80;
 const MAX_TRACERS = 24;
+const MAX_DECALS = 14;
+const MAX_SHOCKWAVES = 8;
+const DECAL_LIFE = 22;
 const _mat = new THREE.Matrix4();
 const _pos = new THREE.Vector3();
 const _quat = new THREE.Quaternion();
@@ -55,18 +77,27 @@ export class Effects {
 
   // Reusable light pool for explosions
   private explosionLights: { light: THREE.PointLight; life: number; maxLife: number }[] = [];
+  // Pooled scorch decals + expanding shockwave rings for rocket/blast craters.
+  private readonly decals: ScorchDecal[] = [];
+  private readonly shocks: Shockwave[] = [];
+  private decalCursor = 0;
+  private shockCursor = 0;
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
+  private groundAt?: (x: number, z: number) => number;
 
-  constructor(scene: THREE.Scene, camera: THREE.PerspectiveCamera) {
+  constructor(scene: THREE.Scene, camera: THREE.PerspectiveCamera, groundAt?: (x: number, z: number) => number) {
     this.scene = scene;
     this.camera = camera;
+    this.groundAt = groundAt;
 
+    // Per-instance colours come from setColorAt()/InstancedMesh.instanceColor.
+    // Do NOT set vertexColors here: BoxGeometry has no colour attribute, which
+    // would zero out the instance tint and render particles/tracers black.
     const pMat = new THREE.MeshBasicMaterial({
       color: 0xffffff,
       transparent: true,
       opacity: 1,
-      vertexColors: true,
       depthWrite: false,
     });
     this.particleMesh = new THREE.InstancedMesh(this.particleGeo, pMat, MAX_PARTICLES);
@@ -81,7 +112,6 @@ export class Effects {
       color: 0xffffff,
       transparent: true,
       opacity: 0.9,
-      vertexColors: true,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
@@ -112,9 +142,63 @@ export class Effects {
     this.tracerMesh.instanceMatrix.needsUpdate = true;
     if (this.particleMesh.instanceColor) this.particleMesh.instanceColor.needsUpdate = true;
     if (this.tracerMesh.instanceColor) this.tracerMesh.instanceColor.needsUpdate = true;
+
+    // Scorch decals: shared PBR-friendly soot splat texture, one unique mesh each for opacity fade.
+    const decalGeo = new THREE.PlaneGeometry(1, 1);
+    const decalMap = tex('scorch');
+    for (let i = 0; i < MAX_DECALS; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        map: decalMap,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
+        color: 0xe8ddd0,
+      });
+      const mesh = new THREE.Mesh(decalGeo, mat);
+      mesh.rotation.x = -Math.PI / 2;
+      mesh.renderOrder = 2;
+      mesh.visible = false;
+      scene.add(mesh);
+      this.decals.push({ active: false, mesh, mat, life: 0, maxLife: DECAL_LIFE });
+    }
+
+    // Shockwave rings: additive expanding torus-like ground rings.
+    const shockGeo = new THREE.RingGeometry(0.74, 1, 44);
+    for (let i = 0; i < MAX_SHOCKWAVES; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: 0xffcf8a,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        toneMapped: false,
+      });
+      const mesh = new THREE.Mesh(shockGeo, mat);
+      mesh.rotation.x = -Math.PI / 2;
+      mesh.visible = false;
+      mesh.renderOrder = 3;
+      scene.add(mesh);
+      this.shocks.push({ active: false, mesh, mat, life: 0, maxLife: 0.32, from: 0.5, to: 4 });
+    }
   }
 
   reset(): void {
+    for (const d of this.decals) {
+      d.active = false;
+      d.life = 0;
+      d.mesh.visible = false;
+    }
+    for (const s of this.shocks) {
+      s.active = false;
+      s.life = 0;
+      s.mesh.visible = false;
+    }
+    this.decalCursor = 0;
+    this.shockCursor = 0;
     for (let i = 0; i < this.particles.length; i++) {
       this.particles[i].active = false;
       this.hideParticle(i);
@@ -203,7 +287,8 @@ export class Effects {
     }
   }
 
-  explosion(pos: THREE.Vector3): void {
+  explosion(pos: THREE.Vector3, radius = 2.4): void {
+    const groundY = this.groundYAt(pos.x, pos.z, pos.y - 0.65);
     // Fire core
     this.spawnBurst(pos, 12, {
       color: 0xffb04a,
@@ -259,13 +344,50 @@ export class Effects {
       this.explosionLights.push(lightEntry);
     }
     lightEntry.light.position.copy(pos);
-    lightEntry.light.position.y = Math.max(1, pos.y);
+    lightEntry.light.position.y = Math.max(groundY + 1, pos.y);
     lightEntry.light.intensity = 10;
     lightEntry.light.color.setHex(0xffaa55);
     lightEntry.life = 0.22;
     lightEntry.maxLife = 0.22;
 
+    // Blast crater: expanding shockwave ring + lingering scorch decal on the floor.
+    this.spawnShockwave(pos.x, groundY, pos.z, radius * 1.35, 0xffb060);
+    this.spawnScorch(pos.x + (Math.random() - 0.5) * radius * 0.25, groundY, pos.z + (Math.random() - 0.5) * radius * 0.25, radius * 1.15);
+
     this.addScreenShake(0.35);
+  }
+
+  /** Resolve floor height under a blast (falls back to a flat estimate). */
+  private groundYAt(x: number, z: number, fallback: number): number {
+    if (this.groundAt) return this.groundAt(x, z);
+    return Math.max(-1.5, fallback);
+  }
+
+  spawnShockwave(x: number, y: number, z: number, radius: number, color = 0xffb060): void {
+    const s = this.shocks[this.shockCursor];
+    this.shockCursor = (this.shockCursor + 1) % MAX_SHOCKWAVES;
+    s.active = true;
+    s.life = 0.34;
+    s.maxLife = 0.34;
+    s.from = Math.min(0.55, radius * 0.25);
+    s.to = Math.max(0.8, radius);
+    s.mat.color.setHex(color);
+    s.mesh.position.set(x, y + 0.07, z);
+    s.mesh.scale.setScalar(s.from);
+    s.mesh.visible = true;
+  }
+
+  spawnScorch(x: number, y: number, z: number, radius: number): void {
+    const d = this.decals[this.decalCursor];
+    this.decalCursor = (this.decalCursor + 1) % MAX_DECALS;
+    d.active = true;
+    d.life = DECAL_LIFE;
+    d.maxLife = DECAL_LIFE;
+    d.mesh.position.set(x, y + 0.035, z);
+    d.mesh.rotation.z = Math.random() * Math.PI * 2;
+    d.mesh.scale.setScalar(Math.max(1, radius));
+    d.mesh.visible = true;
+    d.mat.opacity = 0.82;
   }
 
   spawnBulletTracer(from: THREE.Vector3, to: THREE.Vector3, color = 0xfff0b0): void {
@@ -284,7 +406,9 @@ export class Effects {
     t.x = _mid.x; t.y = _mid.y; t.z = _mid.z;
     t.life = 0.06;
     t.maxLife = 0.06;
-    t.len = Math.min(len, 6);
+    // Full-length beam from the muzzle to the impact so the shot reads on screen;
+    // the origin now sits ahead of the viewmodel, so this no longer clips the camera.
+    t.len = Math.min(len, 110);
     _color.setHex(color);
     t.r = _color.r; t.g = _color.g; t.b = _color.b;
 
@@ -382,7 +506,7 @@ export class Effects {
     const fade = clamp(t.life / t.maxLife, 0, 1);
     _pos.set(t.x, t.y, t.z);
     _quat.set(t.qx, t.qy, t.qz, t.qw);
-    _scale.set(0.025, 0.025, t.len * (0.4 + 0.6 * fade));
+    _scale.set(0.022, 0.022, t.len * (0.4 + 0.6 * fade));
     _mat.compose(_pos, _quat, _scale);
     this.tracerMesh.setMatrixAt(i, _mat);
     _color.setRGB(t.r * fade, t.g * fade, t.b * fade);
@@ -413,8 +537,9 @@ export class Effects {
       p.rotX += p.spinX * dt;
       p.rotY += p.spinY * dt;
 
-      if (p.y < 0.05) {
-        p.y = 0.05;
+      const floor = this.groundAt ? this.groundAt(p.x, p.z) + 0.04 : 0.05;
+      if (p.y < floor) {
+        p.y = floor;
         p.vy *= -0.2;
         p.vx *= 0.7;
         p.vz *= 0.7;
@@ -456,16 +581,43 @@ export class Effects {
       if (l.life <= 0) l.light.intensity = 0;
     }
 
+    for (const d of this.decals) {
+      if (!d.active) continue;
+      d.life -= dt;
+      if (d.life <= 0) {
+        d.active = false;
+        d.mesh.visible = false;
+        continue;
+      }
+      // Hold full strength, then fade out over the last 4 seconds.
+      const fade = clamp(d.life / 4, 0, 1);
+      d.mat.opacity = 0.82 * Math.min(1, fade);
+    }
+
+    for (const s of this.shocks) {
+      if (!s.active) continue;
+      s.life -= dt;
+      if (s.life <= 0) {
+        s.active = false;
+        s.mesh.visible = false;
+        continue;
+      }
+      const t = 1 - s.life / s.maxLife;
+      const ease = 1 - (1 - t) * (1 - t);
+      s.mesh.scale.setScalar(s.from + (s.to - s.from) * ease);
+      s.mat.opacity = (1 - t) * (1 - t) * 0.9;
+    }
+
     // Screen shake decay
     this.screenShake = Math.max(0, this.screenShake - dt * 1.8);
     this.hurtVignette = Math.max(0, this.hurtVignette - dt * 1.5);
   }
 
   applyCameraShake(targetFov: number, dt: number): void {
-    // FOV kick smoothing
+    // Frame-rate independent FOV easing (sprint kick eases out on trigger cancel).
     const current = this.camera.fov;
-    const next = current + (targetFov - current) * Math.min(1, dt * 8);
-    this.camera.fov = next;
+    const next = current + (targetFov - current) * (1 - Math.exp(-dt * 8));
+    this.camera.fov = Math.abs(targetFov - next) < 0.005 ? targetFov : next;
     this.camera.updateProjectionMatrix();
 
     // Shake

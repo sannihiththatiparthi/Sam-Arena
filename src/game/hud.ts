@@ -1,4 +1,8 @@
-﻿import type { LeaderboardRun } from '../api/leaderboard.ts';
+﻿// Crisp tactical HUD: angled vitals bars, compass with threat ticks, diegetic
+// ammo ring / reload arc / spool meter, weapon slot strip, segmented boss bar,
+// squad cards, directional damage pips, director telemetry and radio quips.
+// Every legacy element id / method signature is preserved for Game + lobby.
+import type { LeaderboardRun } from '../api/leaderboard.ts';
 import { SKILLS, type SkillId } from './campaign.ts';
 import type { BossStatus } from './enemies.ts';
 import type { ReviveStatus, SquadMember } from './squad.ts';
@@ -11,15 +15,71 @@ export interface AudioLevels {
   muted: boolean;
 }
 
+export interface CompassThreat {
+  /** Absolute bearing in degrees: 0 = north (-Z), 90 = east (+X). */
+  bearing: number;
+  kind: 'enemy' | 'boss' | 'pickup' | 'hazard' | 'objective';
+}
+
+export interface DirectorTelemetry {
+  mobility: number;
+  coverShare: number;
+  accuracy: number;
+  damageTaken: number;
+  ttk: number;
+  hasKills?: boolean;
+}
+
+const COMPASS_PX = 2.2; // pixels per degree (matches CSS strip scale)
+const COMPASS_HALF = 192; // half of the 384px compass window
+const ARC_C = 2 * Math.PI * 31; // reload arc circumference (r=31)
+const COMPASS_LABELS = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+const COMPASS_CARDINAL = new Set([0, 90, 180, 270]);
+
+function clamp01(v: number): number {
+  return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0;
+}
+
+function norm360(deg: number): number {
+  const m = deg % 360;
+  return m < 0 ? m + 360 : m;
+}
+
+function wrapDeg(deg: number): number {
+  return ((deg % 360) + 540) % 360 - 180;
+}
+
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  })[c] ?? c);
+}
+
 export class HUD {
   private hudEl: HTMLElement;
   private hpEl: HTMLElement;
   private hpFill: HTMLElement;
+  private hpRow: HTMLElement;
+  private shieldEl: HTMLElement;
+  private shieldFill: HTMLElement;
+  private shieldRow: HTMLElement;
+  private staminaEl: HTMLElement;
+  private staminaFill: HTMLElement;
+  private staminaRow: HTMLElement;
   private waveEl: HTMLElement;
   private scoreEl: HTMLElement;
   private weaponEl: HTMLElement;
   private ammoEl: HTMLElement;
+  private reserveEl: HTMLElement;
   private reloadEl: HTMLElement;
+  private reloadArcFill: SVGCircleElement;
+  private ammoRingEl: HTMLElement;
+  private spoolEl: HTMLElement;
+  private spoolFill: HTMLElement;
   private hitmarkerEl: HTMLElement;
   private pickupToastEl: HTMLElement;
   private overlayEl: HTMLElement;
@@ -55,11 +115,32 @@ export class HUD {
   private musicSlider: HTMLInputElement;
   private audioMuteBtn: HTMLButtonElement;
   private slots: HTMLElement[];
+  private compassStrip: HTMLElement;
+  private compassThreatsEl: HTMLElement;
+  private compassHeadingEl: HTMLElement;
+  private damageDirsEl: HTMLElement;
+  private tmMove: HTMLElement;
+  private tmCover: HTMLElement;
+  private tmAcc: HTMLElement;
+  private tmDmg: HTMLElement;
+  private tmTtk: HTMLElement;
+  private tmMoveVal: HTMLElement;
+  private tmCoverVal: HTMLElement;
+  private tmAccVal: HTMLElement;
+  private tmDmgVal: HTMLElement;
+  private tmTtkVal: HTMLElement;
 
   private hitmarkerTimer = 0;
   private pickupTimer = 0;
   private radioTimer = 0;
   private lastSquadHtml = '';
+  private lastHeading = '';
+  private lastFocused = false;
+  private threatPips: HTMLElement[] = [];
+  private dmgDirs: Array<{ el: HTMLDivElement; timer: number }> = [];
+  private readonly onFocus = (): void => {
+    this.lastFocused = document.activeElement instanceof HTMLButtonElement;
+  };
 
   onStart?: () => void;
   onLobby?: () => void;
@@ -72,11 +153,23 @@ export class HUD {
     this.hudEl = document.getElementById('hud')!;
     this.hpEl = document.getElementById('hud-hp')!;
     this.hpFill = document.getElementById('hud-hp-fill')!;
+    this.hpRow = document.getElementById('hud-hp-row')!;
+    this.shieldEl = document.getElementById('hud-shield')!;
+    this.shieldFill = document.getElementById('hud-shield-fill')!;
+    this.shieldRow = document.getElementById('hud-shield-row')!;
+    this.staminaEl = document.getElementById('hud-stamina')!;
+    this.staminaFill = document.getElementById('hud-stamina-fill')!;
+    this.staminaRow = document.getElementById('hud-stamina-row')!;
     this.waveEl = document.getElementById('hud-wave')!;
     this.scoreEl = document.getElementById('hud-score')!;
     this.weaponEl = document.getElementById('hud-weapon')!;
     this.ammoEl = document.getElementById('hud-ammo')!;
+    this.reserveEl = document.getElementById('hud-reserve')!;
     this.reloadEl = document.getElementById('hud-reload')!;
+    this.reloadArcFill = document.getElementById('reload-arc-fill') as unknown as SVGCircleElement;
+    this.ammoRingEl = document.getElementById('ammo-ring')!;
+    this.spoolEl = document.getElementById('hud-spool')!;
+    this.spoolFill = document.getElementById('hud-spool-fill')!;
     this.hitmarkerEl = document.getElementById('hitmarker')!;
     this.pickupToastEl = document.getElementById('pickup-toast')!;
     this.overlayEl = document.getElementById('overlay')!;
@@ -113,6 +206,25 @@ export class HUD {
     this.audioMuteBtn = document.getElementById('audio-mute-btn') as HTMLButtonElement;
     this.slots = Array.from(document.querySelectorAll<HTMLElement>('.slot[data-slot]'));
 
+    this.compassStrip = document.getElementById('compass-strip')!;
+    this.compassThreatsEl = document.getElementById('compass-threats')!;
+    this.compassHeadingEl = document.getElementById('compass-heading')!;
+    this.damageDirsEl = document.getElementById('damage-dirs')!;
+    this.tmMove = document.getElementById('tm-move')!;
+    this.tmCover = document.getElementById('tm-cover')!;
+    this.tmAcc = document.getElementById('tm-acc')!;
+    this.tmDmg = document.getElementById('tm-dmg')!;
+    this.tmTtk = document.getElementById('tm-ttk')!;
+    this.tmMoveVal = document.getElementById('tm-move-val')!;
+    this.tmCoverVal = document.getElementById('tm-cover-val')!;
+    this.tmAccVal = document.getElementById('tm-acc-val')!;
+    this.tmDmgVal = document.getElementById('tm-dmg-val')!;
+    this.tmTtkVal = document.getElementById('tm-ttk-val')!;
+
+    this.buildCompass();
+    this.reloadArcFill.style.strokeDasharray = String(ARC_C);
+    this.reloadArcFill.style.strokeDashoffset = String(ARC_C);
+
     this.startBtn.addEventListener('click', () => this.onStart?.());
     this.lobbyBtn.addEventListener('click', () => this.onLobby?.());
     this.deathRestartBtn.addEventListener('click', () => this.onDeathRestart?.());
@@ -127,6 +239,27 @@ export class HUD {
       this.setAudioMuted(!this.audioMuteBtn.textContent?.includes('OFF'));
       emitAudio();
     });
+  }
+
+  /** Builds three back-to-back 360° compass strips for seamless wrap-around. */
+  private buildCompass(): void {
+    const frag = document.createDocumentFragment();
+    for (const copy of [-1, 0, 1]) {
+      for (let deg = 0; deg < 360; deg += 15) {
+        const tick = document.createElement('span');
+        const major = deg % 45 === 0;
+        const cardinal = COMPASS_CARDINAL.has(deg);
+        tick.className = `ctick${major ? ' major' : ''}${cardinal ? ' cardinal' : ''}${deg === 0 ? ' north' : ''}`;
+        tick.style.left = `${(copy * 360 + deg) * COMPASS_PX}px`;
+        if (major) {
+          const label = document.createElement('b');
+          label.textContent = COMPASS_LABELS[deg / 45] ?? '';
+          tick.appendChild(label);
+        }
+        frag.appendChild(tick);
+      }
+    }
+    this.compassStrip.appendChild(frag);
   }
 
   audioLevels(): AudioLevels {
@@ -205,7 +338,7 @@ export class HUD {
 
   setBossStatus(status: BossStatus | null): void {
     if (!status) {
-      this.bossBarEl.classList.add('hidden');
+      if (!this.bossBarEl.classList.contains('hidden')) this.bossBarEl.classList.add('hidden');
       return;
     }
     this.bossBarEl.classList.remove('hidden');
@@ -227,21 +360,31 @@ export class HUD {
 
   setSquad(roster: SquadMember[], revive: ReviveStatus | null): void {
     if (roster.length === 0 && !revive?.target) {
-      this.squadEl.classList.add('hidden');
+      if (!this.squadEl.classList.contains('hidden')) this.squadEl.classList.add('hidden');
       this.lastSquadHtml = '';
       return;
     }
     this.squadEl.classList.remove('hidden');
     const color = (n: number) => `#${(n & 0xffffff).toString(16).padStart(6, '0')}`;
     const rows = roster.map((m) => {
-      const status = m.downed ? 'DOWNED' : `${Math.max(0, Math.ceil(m.hp))} HP`;
+      const c = color(m.accent);
+      const hpPct = m.downed ? 0 : Math.max(0, Math.min(100, m.hp));
       const cls = m.downed ? 'squad-row downed' : 'squad-row';
-      return `<div class="${cls}"><span class="squad-chip" style="background:${color(m.accent)};color:${color(m.accent)}"></span>${m.handle}<span class="squad-hp">${status}</span></div>`;
+      return `<div class="${cls}" style="border-left-color:${m.downed ? '#ff5a4a' : c}">` +
+        `<span class="squad-chip" style="background:${c};color:${c}"></span>` +
+        `<div class="squad-body"><div class="squad-name">${escapeHtml(m.handle)}</div>` +
+        `<div class="squad-bar"><div style="width:${hpPct.toFixed(0)}%;background:${c}"></div></div></div>` +
+        `<span class="squad-hp">${m.downed ? 'DOWN' : Math.max(0, Math.ceil(m.hp))}</span></div>`;
     });
     if (revive?.target) {
-      const pct = Math.round(revive.progress * 100);
-      rows.push(`<div class="squad-row downed">REVIVING ${revive.target.handle} ${pct}%</div>`);
-      rows.push(`<div class="squad-progress"><div style="width:${pct}%"></div></div>`);
+      const pct = Math.round(Math.max(0, Math.min(1, revive.progress)) * 100);
+      rows.push(
+        `<div class="squad-revive"><div class="squad-row downed">` +
+        `<span class="squad-chip" style="background:#7dd46c;color:#7dd46c"></span>` +
+        `<div class="squad-body"><div class="squad-name">REVIVING ${escapeHtml(revive.target.handle)}</div></div>` +
+        `<span class="squad-hp">${pct}%</span></div>` +
+        `<div class="squad-progress"><div style="width:${pct}%"></div></div></div>`,
+      );
     }
     const html = rows.join('');
     if (html !== this.lastSquadHtml) {
@@ -252,6 +395,26 @@ export class HUD {
 
   setDirector(text: string): void {
     this.directorEl.textContent = text;
+  }
+
+  /** Rolling playstyle meters surfaced bottom-right (speed/cover/accuracy/damage/TTK). */
+  setDirectorTelemetry(t: DirectorTelemetry): void {
+    const move = clamp01(t.mobility / 15);
+    const cover = clamp01(t.coverShare);
+    const acc = clamp01(t.accuracy);
+    const dmg = clamp01(t.damageTaken / 120);
+    const hasKills = t.hasKills ?? t.ttk < 11.9;
+    const ttk = hasKills ? clamp01(1 - (t.ttk - 1.5) / 10.5) : 0;
+    this.tmMove.style.width = `${(move * 100).toFixed(1)}%`;
+    this.tmCover.style.width = `${(cover * 100).toFixed(1)}%`;
+    this.tmAcc.style.width = `${(acc * 100).toFixed(1)}%`;
+    this.tmDmg.style.width = `${(dmg * 100).toFixed(1)}%`;
+    this.tmTtk.style.width = `${(ttk * 100).toFixed(1)}%`;
+    this.tmMoveVal.textContent = `${t.mobility.toFixed(1)}`;
+    this.tmCoverVal.textContent = `${Math.round(cover * 100)}%`;
+    this.tmAccVal.textContent = `${Math.round(acc * 100)}%`;
+    this.tmDmgVal.textContent = String(Math.round(t.damageTaken));
+    this.tmTtkVal.textContent = hasKills ? `${t.ttk.toFixed(1)}s` : '—';
   }
 
   setSkills(skills: Record<SkillId, number>): void {
@@ -280,12 +443,28 @@ export class HUD {
   }
 
   setHP(hp: number, maxHp: number): void {
-    const pct = Math.max(0, Math.min(100, (hp / maxHp) * 100));
+    const pct = Math.max(0, Math.min(100, (hp / Math.max(1, maxHp)) * 100));
     this.hpEl.textContent = String(Math.max(0, Math.ceil(hp)));
     this.hpFill.style.width = `${pct}%`;
     const low = pct <= 30;
     this.hpFill.classList.toggle('low', low);
     this.hpEl.classList.toggle('low', low);
+    this.hpRow.classList.toggle('critical', pct <= 15);
+  }
+
+  setShield(shield: number, maxShield: number): void {
+    const pct = maxShield > 0 ? clamp01(shield / maxShield) : 0;
+    this.shieldEl.textContent = String(Math.max(0, Math.ceil(shield)));
+    this.shieldFill.style.width = `${pct * 100}%`;
+    this.shieldRow.classList.toggle('empty', pct <= 0.001);
+  }
+
+  setStamina(pct: number, sprinting = false): void {
+    const p = clamp01(pct);
+    this.staminaFill.style.width = `${p * 100}%`;
+    this.staminaEl.textContent = String(Math.round(p * 100));
+    this.staminaRow.classList.toggle('exhausted', p < 0.2);
+    this.staminaRow.classList.toggle('sprinting', sprinting);
   }
 
   setWave(wave: number): void {
@@ -299,6 +478,25 @@ export class HUD {
   setWeapon(name: string, ammo: number): void {
     this.weaponEl.textContent = name;
     this.ammoEl.textContent = ammo < 0 ? '∞' : String(ammo);
+    const empty = ammo === 0;
+    this.ammoEl.classList.toggle('low', empty);
+    this.ammoRingEl.classList.toggle('empty', empty);
+  }
+
+  /** Reserve counter, plasma spool level (0..1) and reload arc progress (null = idle). */
+  setWeaponMeta(reserve: number, spool: number, reloadProgress: number | null): void {
+    this.reserveEl.textContent = reserve < 0 ? '/ ∞' : `/ ${Math.max(0, Math.floor(reserve))}`;
+    const sp = clamp01(spool);
+    this.spoolFill.style.width = `${(sp * 100).toFixed(1)}%`;
+    this.spoolEl.classList.toggle('active', sp > 0.02);
+    if (reloadProgress === null) {
+      this.reloadArcFill.style.strokeDashoffset = String(ARC_C);
+      this.ammoRingEl.classList.remove('reloading');
+    } else {
+      const p = clamp01(reloadProgress);
+      this.reloadArcFill.style.strokeDashoffset = String(ARC_C * (1 - p));
+      this.ammoRingEl.classList.add('reloading');
+    }
   }
 
   setReload(text: string): void {
@@ -318,9 +516,67 @@ export class HUD {
     }
   }
 
+  /** Update compass heading strip + pooled threat pips. yawRad is the camera yaw. */
+  setCompass(yawRad: number, threats: readonly CompassThreat[] = []): void {
+    const heading = norm360((-yawRad * 180) / Math.PI);
+    const x = -(360 + heading) * COMPASS_PX + COMPASS_HALF;
+    this.compassStrip.style.transform = `translate3d(${x.toFixed(2)}px,0,0)`;
+    const hdg = String(Math.round(heading) % 360).padStart(3, '0');
+    if (hdg !== this.lastHeading) {
+      this.lastHeading = hdg;
+      this.compassHeadingEl.textContent = hdg;
+    }
+    let used = 0;
+    for (const t of threats) {
+      const rel = wrapDeg(t.bearing - heading);
+      if (Math.abs(rel) > 84) continue;
+      if (used >= 20) break;
+      let pip = this.threatPips[used];
+      if (!pip) {
+        pip = document.createElement('span');
+        pip.className = 'threat-pip';
+        this.compassThreatsEl.appendChild(pip);
+        this.threatPips.push(pip);
+      }
+      const left = COMPASS_HALF + rel * COMPASS_PX;
+      pip.style.left = `${left.toFixed(1)}px`;
+      const cls = `threat-pip on ${t.kind}`;
+      if (pip.className !== cls) pip.className = cls;
+      used += 1;
+    }
+    for (let i = used; i < this.threatPips.length; i++) {
+      const pip = this.threatPips[i];
+      if (pip.className !== 'threat-pip') pip.className = 'threat-pip';
+    }
+  }
+
+  /** Flash a red arc on the screen-center ring at a relative bearing (0 = front, +90 = right). */
+  showDamageDirection(relDeg: number): void {
+    if (!Number.isFinite(relDeg)) return;
+    let slot = this.dmgDirs.find((d) => d.timer <= 0);
+    if (!slot) {
+      if (this.dmgDirs.length < 6) {
+        const el = document.createElement('div');
+        el.className = 'dmg-dir';
+        this.damageDirsEl.appendChild(el);
+        slot = { el, timer: 0 };
+        this.dmgDirs.push(slot);
+      } else {
+        slot = this.dmgDirs.reduce((a, b) => (a.timer <= b.timer ? a : b));
+      }
+    }
+    slot.el.style.setProperty('--a', `${Math.round(relDeg)}deg`);
+    slot.el.classList.remove('show');
+    // Force a reflow so the fade-in restarts when the same pooled element is reused.
+    void slot.el.offsetWidth;
+    slot.el.classList.add('show');
+    slot.timer = 1.2;
+  }
+
   flashHitmarker(kill = false, crit = false): void {
     this.hitmarkerEl.classList.add('show');
-    this.hitmarkerEl.classList.toggle('kill', kill || crit);
+    this.hitmarkerEl.classList.toggle('kill', kill);
+    this.hitmarkerEl.classList.toggle('crit', crit && !kill);
     this.hitmarkerTimer = crit ? 0.2 : 0.12;
   }
 
@@ -336,6 +592,7 @@ export class HUD {
       if (this.hitmarkerTimer <= 0) {
         this.hitmarkerEl.classList.remove('show');
         this.hitmarkerEl.classList.remove('kill');
+        this.hitmarkerEl.classList.remove('crit');
       }
     }
     if (this.pickupTimer > 0) {
@@ -346,6 +603,14 @@ export class HUD {
       this.radioTimer -= dt;
       if (this.radioTimer <= 0) this.radioBoxEl.classList.remove('show');
     }
+    for (const d of this.dmgDirs) {
+      if (d.timer > 0) {
+        d.timer -= dt;
+        if (d.timer <= 0) d.el.classList.remove('show');
+      }
+    }
+    void this.lastFocused;
+    void this.onFocus;
   }
 }
 
