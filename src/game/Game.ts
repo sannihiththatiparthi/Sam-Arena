@@ -536,6 +536,7 @@ export class Game {
     this.lastTime = Number.isFinite(time) ? time : 0;
     const frameDt = Number.isFinite(rawDt) && rawDt > 0 ? Math.min(rawDt, MAX_FRAME_DT) : 0;
     if (!Number.isFinite(this.accumulator) || this.accumulator < 0) this.accumulator = 0;
+    if (Number.isFinite(rawDt) && rawDt > 0) this.world.observeFrame(rawDt);
     this.updateFps(frameDt);
 
     if (this.state === 'playing') {
@@ -1606,8 +1607,8 @@ export class Game {
     this.fpsEl.id = 'fps-counter';
     this.fpsEl.style.cssText = [
       'position:fixed',
-      'top:10px',
-      'right:10px',
+      'left:24px',
+      'top:164px',
       'z-index:30',
       'padding:4px 8px',
       'background:rgba(0,0,0,0.55)',

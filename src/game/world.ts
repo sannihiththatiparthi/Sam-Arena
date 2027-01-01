@@ -169,10 +169,51 @@ function pbr(mapName: string | null, o: PbrOpts = {}): THREE.MeshStandardMateria
   return new THREE.MeshStandardMaterial(params);
 }
 
-/** Emissive accent material (lit base + strong emissive). */
+/**
+ * Emissive accent material (lit base + strong emissive). Cached because identical
+ * glow parameters recur across builders; pulse fixtures clone before animating.
+ */
+const glowCache = new Map<string, THREE.MeshStandardMaterial>();
 function glowMat(color: number, intensity = 1.4, mapName: string | null = null): THREE.MeshStandardMaterial {
-  return pbr(mapName, { color: 0x202020, emissive: color, emissiveIntensity: intensity, rough: 0.4, metal: 0.25, env: 0.7 });
+  const key = `${color}|${intensity}|${mapName ?? ''}`;
+  const hit = glowCache.get(key);
+  if (hit) return hit;
+  const mat = pbr(mapName, { color: 0x202020, emissive: color, emissiveIntensity: intensity, rough: 0.4, metal: 0.25, env: 0.7 });
+  glowCache.set(key, mat);
+  return mat;
 }
+
+/** Concatenate pre-transformed geometries into one non-indexed position/normal/uv buffer. */
+function mergeNonIndexedGeos(geos: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  let total = 0;
+  for (const g of geos) total += (g.attributes.position as THREE.BufferAttribute | undefined)?.count ?? 0;
+  const pos = new Float32Array(total * 3);
+  const nor = new Float32Array(total * 3);
+  const uv = new Float32Array(total * 2);
+  let cursor = 0;
+  for (const g of geos) {
+    const p = g.attributes.position as THREE.BufferAttribute | undefined;
+    if (!p) continue;
+    pos.set(p.array as Float32Array, cursor * 3);
+    const n = g.attributes.normal as THREE.BufferAttribute | undefined;
+    if (n) nor.set(n.array as Float32Array, cursor * 3);
+    const u = g.attributes.uv as THREE.BufferAttribute | undefined;
+    if (u) uv.set(u.array as Float32Array, cursor * 2);
+    cursor += p.count;
+  }
+  const merged = new THREE.BufferGeometry();
+  merged.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  merged.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+  merged.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  merged.computeBoundingSphere();
+  merged.computeBoundingBox();
+  return merged;
+}
+
+export type QualityLevel = 'high' | 'medium' | 'low';
+const PIXEL_RATIO_CAPS: Record<QualityLevel, number> = { high: 1.5, medium: 1.0, low: 0.75 };
+const MAX_WORLD_LIGHTS = 1;
+const MAX_RIM_LIGHTS = 1;
 
 /** Box geometry with UVs scaled to metres so textures never stretch on big shapes. */
 function boxGeo(w: number, h: number, d: number, tile = 2.4): THREE.BufferGeometry {
@@ -279,6 +320,10 @@ export class World {
   private ownedTextures: THREE.Texture[] = [];
   private occupied: Array<{ x: number; z: number; r: number }> = [];
   private clearZones: Zone[] = [];
+  private qualityLevel: QualityLevel = 'high';
+  private fixedQuality: QualityLevel | null = null;
+  private frameEma = 0;
+  private slowTime = 0;
 
   constructor(canvas: HTMLCanvasElement, map: MapConfig = resolveMapConfig()) {
     this.map = map;
@@ -293,13 +338,22 @@ export class World {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    // The map is static after batching, so the sun shadow map is rendered once and
+    // refreshed only when the map rebuilds or an instanced crate is destroyed.
+    this.renderer.shadowMap.autoUpdate = false;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+
+    const qualityParam = new URLSearchParams(window.location.search).get('quality');
+    if (qualityParam === 'high' || qualityParam === 'medium' || qualityParam === 'low') {
+      this.fixedQuality = qualityParam;
+    }
 
     this.buildLights();
     this.scene.add(this.mapGroup);
     this.ensureOverlays();
     this.applyPreset(map.preset);
+    this.applyQualityLevel(this.fixedQuality ?? 'high');
 
     window.addEventListener('resize', () => this.onResize());
   }
@@ -349,6 +403,8 @@ export class World {
     this.clearZones = [];
     this.crateMesh = null;
     this.barrelMesh = null;
+    for (const mat of glowCache.values()) mat.dispose();
+    glowCache.clear();
   }
 
   private buildMap(): void {
@@ -421,7 +477,7 @@ export class World {
 
     for (const l of this.rimLights) { this.scene.remove(l); l.dispose(); }
     this.rimLights = [];
-    for (const r of cfg.rimLights) {
+    for (const r of cfg.rimLights.slice(0, MAX_RIM_LIGHTS)) {
       const light = new THREE.PointLight(r.color, r.intensity, r.distance, 2);
       light.position.set(...r.pos);
       light.userData.baseIntensity = r.intensity;
@@ -503,6 +559,7 @@ export class World {
       this.scene.fog.color.copy(this.baseFogColor);
     }
     this.scene.environmentIntensity = cfg.envIntensity * (enabled ? 1.15 : 0.9);
+    this.readFill.visible = enabled;
     this.readFill.intensity = enabled ? (this.map.preset === 'horror' ? 2.8 : 1.1) : 0;
     for (const l of this.rimLights) {
       const base = (l.userData.baseIntensity as number | undefined) ?? 1;
@@ -547,12 +604,27 @@ export class World {
   private addLight(color: number, intensity: number, distance: number, x: number, y: number, z: number, amp = 0.16, speed = 2.2): THREE.PointLight {
     const light = new THREE.PointLight(color, intensity, distance, 2);
     light.position.set(x, y, z);
+    // Forward shading evaluates every PointLight per fragment. Only the most recent
+    // registration (the central monument, built last) stays a real light; sconces and
+    // beacons remain strong emissive fixtures, which reads the same at a fraction of cost.
+    if (this.worldLights.length >= MAX_WORLD_LIGHTS) {
+      const prev = this.worldLights.shift();
+      if (prev) { this.scene.remove(prev.light); prev.light.dispose(); }
+    }
     this.scene.add(light);
     this.worldLights.push({ light, base: intensity, amp, speed, phase: Math.random() * 6.28 });
     return light;
   }
 
   private addPulse(mesh: THREE.Mesh, base = 1.3, speed = 2.2): THREE.Mesh {
+    // Pulsing animates material.emissiveIntensity, so each fixture gets its own clone
+    // even when its base glow material is shared from the cache.
+    const src = mesh.material;
+    if (src && !Array.isArray(src) && (src as THREE.Material).isMaterial) {
+      const clone = (src as THREE.MeshStandardMaterial).clone();
+      clone.userData = {};
+      mesh.material = clone;
+    }
     mesh.userData.pulseBase = base;
     mesh.userData.pulseSpeed = speed;
     mesh.userData.pulsePhase = Math.random() * 6.28;
@@ -616,6 +688,109 @@ export class World {
     this.buildDestructibles(look);
     this.buildJumpPads(look);
     this.buildAtmosphere();
+    this.batchStaticMap();
+  }
+
+  /**
+   * Merge the static arena meshes by (material, shadow flags) into a handful of draw
+   * calls. Live/animated objects (ground ray target, sky dome, dust, jump pads, dash
+   * lanes, destructible instances, pulsing emissive fixtures) are kept separate.
+   */
+  private batchStaticMap(): void {
+    this.mapGroup.updateMatrixWorld(true);
+    const excluded = new Set<THREE.Object3D>();
+    const excludeTree = (obj: THREE.Object3D | null | undefined): void => {
+      if (!obj) return;
+      obj.traverse((c) => excluded.add(c));
+    };
+    for (const t of this.rayTargets) excludeTree(t);
+    excludeTree(this.sky);
+    excludeTree(this.dust);
+    for (const p of this.jumpPads) excludeTree(p.mesh);
+    for (const l of this.dashLanes) excludeTree(l.mesh);
+    excludeTree(this.crateMesh);
+    excludeTree(this.barrelMesh);
+    for (const m of this.pulseMeshes) excludeTree(m);
+
+    interface Bucket { mat: THREE.Material; cast: boolean; recv: boolean; geos: THREE.BufferGeometry[]; sources: THREE.Mesh[]; }
+    const buckets = new Map<string, Bucket>();
+    const visit = (obj: THREE.Object3D): void => {
+      for (const child of obj.children.slice()) {
+        if (excluded.has(child)) continue;
+        const mesh = child as THREE.Mesh;
+        if (mesh.isMesh && !(child as THREE.InstancedMesh).isInstancedMesh && !Array.isArray(mesh.material) && mesh.visible) {
+          const mat = mesh.material as THREE.Material;
+          const key = `${mat.uuid}|${mesh.castShadow ? 1 : 0}|${mesh.receiveShadow ? 1 : 0}`;
+          let bucket = buckets.get(key);
+          if (!bucket) {
+            bucket = { mat, cast: mesh.castShadow, recv: mesh.receiveShadow, geos: [], sources: [] };
+            buckets.set(key, bucket);
+          }
+          const g = mesh.geometry.index ? mesh.geometry.toNonIndexed() : mesh.geometry.clone();
+          g.applyMatrix4(mesh.matrixWorld);
+          bucket.geos.push(g);
+          bucket.sources.push(mesh);
+        }
+        visit(child);
+      }
+    };
+    visit(this.mapGroup);
+
+    for (const bucket of buckets.values()) {
+      const merged = mergeNonIndexedGeos(bucket.geos);
+      for (const g of bucket.geos) g.dispose();
+      for (const mesh of bucket.sources) {
+        mesh.parent?.remove(mesh);
+        mesh.geometry.dispose();
+      }
+      const batch = new THREE.Mesh(merged, bucket.mat);
+      batch.castShadow = bucket.cast;
+      batch.receiveShadow = bucket.recv;
+      batch.matrixAutoUpdate = false;
+      this.mapGroup.add(batch);
+    }
+
+    // Drop now-empty transform groups left behind by the builders.
+    const prune = (obj: THREE.Object3D): void => {
+      for (let i = obj.children.length - 1; i >= 0; i--) {
+        const child = obj.children[i];
+        if (!(child as THREE.Mesh).isMesh && !(child as THREE.Points).isPoints && !(child as THREE.Light).isLight) {
+          prune(child);
+          if (child.children.length === 0) obj.remove(child);
+        }
+      }
+    };
+    prune(this.mapGroup);
+    this.renderer.shadowMap.needsUpdate = true;
+  }
+
+  /** Merge direct child meshes of a live prop (pad/lane) by material, keeping its animation. */
+  private mergeChildMeshes(root: THREE.Mesh): void {
+    const children = root.children.filter((c): c is THREE.Mesh => (c as THREE.Mesh).isMesh && !Array.isArray((c as THREE.Mesh).material));
+    if (children.length === 0) return;
+    const buckets = new Map<string, { mat: THREE.Material; geos: THREE.BufferGeometry[]; meshes: THREE.Mesh[] }>();
+    for (const child of children) {
+      const mat = child.material as THREE.Material;
+      let bucket = buckets.get(mat.uuid);
+      if (!bucket) { bucket = { mat, geos: [], meshes: [] }; buckets.set(mat.uuid, bucket); }
+      child.updateMatrix();
+      const g = child.geometry.index ? child.geometry.toNonIndexed() : child.geometry.clone();
+      g.applyMatrix4(child.matrix);
+      bucket.geos.push(g);
+      bucket.meshes.push(child);
+    }
+    for (const bucket of buckets.values()) {
+      const merged = mergeNonIndexedGeos(bucket.geos);
+      for (const g of bucket.geos) g.dispose();
+      for (const m of bucket.meshes) {
+        root.remove(m);
+        m.geometry.dispose();
+      }
+      const mesh = new THREE.Mesh(merged, bucket.mat);
+      mesh.castShadow = false;
+      mesh.receiveShadow = false;
+      root.add(mesh);
+    }
   }
 
   // ---------------------------------------------------------------- runtime API
@@ -623,12 +798,70 @@ export class World {
     this.renderer.render(this.scene, this.camera);
   }
 
+  /**
+   * Real-time pacing monitor (called from the main loop with the raw frame delta):
+   * if the device sustains under ~38 fps, step quality down once per threshold.
+   * Disabled when ?quality=high|medium|low pins a tier.
+   */
+  observeFrame(rawDt: number): void {
+    if (this.fixedQuality) return;
+    if (!(rawDt > 0.004) || rawDt > 0.25 || document.hidden) return;
+    this.frameEma = this.frameEma === 0 ? rawDt : this.frameEma + (rawDt - this.frameEma) * 0.05;
+    if (this.frameEma > 0.026) this.slowTime += rawDt;
+    else this.slowTime = Math.max(0, this.slowTime - rawDt * 0.75);
+    if (this.slowTime >= 2.4) {
+      this.slowTime = 0;
+      this.frameEma = 0.02;
+      if (this.qualityLevel === 'high') this.applyQualityLevel('medium');
+      else if (this.qualityLevel === 'medium') this.applyQualityLevel('low');
+    }
+  }
+
+  get quality(): QualityLevel {
+    return this.qualityLevel;
+  }
+
+  get qualityPinned(): boolean {
+    return this.fixedQuality !== null;
+  }
+
+  /** Manually pin a render-quality tier (also disables auto-throttle). */
+  setQuality(level: QualityLevel): void {
+    this.fixedQuality = level;
+    this.applyQualityLevel(level);
+  }
+
+  private applyQualityLevel(level: QualityLevel): void {
+    this.qualityLevel = level;
+    const cap = PIXEL_RATIO_CAPS[level];
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, cap));
+    this.renderer.setSize(window.innerWidth, window.innerHeight);
+    const shadows = level !== 'low';
+    const shadowChanged = this.renderer.shadowMap.enabled !== shadows;
+    this.renderer.shadowMap.enabled = shadows;
+    this.sun.castShadow = shadows;
+    if (shadowChanged) {
+      this.scene.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (!mesh.isMesh) return;
+        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        for (const m of mats) if (m) (m as THREE.Material).needsUpdate = true;
+      });
+    }
+    if (shadows) this.renderer.shadowMap.needsUpdate = true;
+    if (this.dust) this.dust.visible = level !== 'low';
+    if (this.bloomEl) this.bloomEl.style.display = level === 'low' ? 'none' : '';
+    if (this.grainEl) this.grainEl.style.display = level === 'low' ? 'none' : '';
+    if (document.body) document.body.dataset.quality = level;
+  }
+
   onResize(): void {
     const w = Math.max(1, window.innerWidth);
     const h = Math.max(1, window.innerHeight);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    const cap = PIXEL_RATIO_CAPS[this.qualityLevel];
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, cap));
     this.renderer.setSize(w, h);
   }
 
@@ -755,6 +988,7 @@ export class World {
     }
     if (this.crateMesh) this.crateMesh.instanceMatrix.needsUpdate = true;
     if (this.barrelMesh) this.barrelMesh.instanceMatrix.needsUpdate = true;
+    this.renderer.shadowMap.needsUpdate = true;
   }
 
   /** Frame animation: sconce flicker, emissive pulses, pad spin, lane charges, dust. */
@@ -807,7 +1041,7 @@ export class World {
       }
     }
 
-    if (this.dust && this.dustPos && this.dustVel) {
+    if (this.dust && this.dust.visible && this.dustPos && this.dustVel) {
       const pos = this.dustPos;
       const vel = this.dustVel;
       const count = pos.length / 3;
@@ -1747,8 +1981,10 @@ export class World {
       const halfX = Math.abs(ca) * hl + Math.abs(sa) * hw + 0.25;
       const halfZ = Math.abs(sa) * hl + Math.abs(ca) * hw + 0.25;
 
-      const stripe = glowMat(look.accent, 0.55);
-      const chevron = glowMat(look.secondary, 1.6);
+      const stripe = glowMat(look.accent, 0.55).clone();
+      const chevron = glowMat(look.secondary, 1.6).clone();
+      stripe.userData = {};
+      chevron.userData = {};
       stripe.userData.baseEmissive = 0.55;
       chevron.userData.baseEmissive = 1.6;
       const glowMats: THREE.MeshStandardMaterial[] = [stripe, chevron];
@@ -1774,6 +2010,7 @@ export class World {
         mesh.add(rail);
       }
       mesh.userData.glowMats = glowMats;
+      this.mergeChildMeshes(mesh);
       this.dashLanes.push({ x: lx, z: lz, halfX, halfZ, dirX, dirZ, boost: 14.5, cooldown: 0, mesh });
     }
   }
@@ -1858,6 +2095,7 @@ export class World {
     const col = this.colliders[c.colliderIndex];
     if (col) col.height = 0;
     this.hideCrateInstance(c);
+    this.renderer.shadowMap.needsUpdate = true;
     this.destructionEvents.push({ x: c.x, z: c.z, drop: c.drop, explosive: c.shape === 'barrel' });
     return true;
   }
@@ -1959,8 +2197,10 @@ export class World {
       rough: look.pillarRough, metal: theme === 'foundry' ? 0.7 : look.pillarMetal, env: look.env,
     });
     for (const pos of PAD_POSITIONS) {
-      const padGlow = glowMat(look.accent, 1.1);
-      const ringGlow = glowMat(look.secondary, 1.75);
+      const padGlow = glowMat(look.accent, 1.1).clone();
+      const ringGlow = glowMat(look.secondary, 1.75).clone();
+      padGlow.userData = {};
+      ringGlow.userData = {};
       padGlow.userData.baseEmissive = 1.1;
       ringGlow.userData.baseEmissive = 1.75;
       const glowMats = [padGlow, ringGlow];
@@ -1984,6 +2224,7 @@ export class World {
         mesh.add(stud);
       }
       mesh.userData.glowMats = glowMats;
+      this.mergeChildMeshes(mesh);
       this.jumpPads.push({ x: pos.x, z: pos.z, radius: 1.3, force: 14.6, cooldown: 0, mesh });
     }
   }
@@ -2019,6 +2260,8 @@ export class World {
     const pts = new THREE.Points(geo, mat);
     pts.frustumCulled = false;
     pts.renderOrder = 5;
+    // Low quality hides dust; keep that true across act switches even when shadows are off.
+    pts.visible = this.qualityLevel !== 'low';
     this.mapGroup.add(pts);
     this.dust = pts;
     this.dustPos = pos;

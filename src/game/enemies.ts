@@ -293,7 +293,9 @@ function part(
   const m = new THREE.Mesh(geo, mat);
   m.position.set(x, y, z);
   m.rotation.set(rx, ry, rz);
-  m.castShadow = true;
+  // Enemies are dynamic; the sun shadow map is static (baked once per map), so pooled
+  // creature parts stay out of the shadow pass and rely on shading + emissive accents.
+  m.castShadow = false;
   parent.add(m);
   return m;
 }
@@ -1872,7 +1874,7 @@ export class EnemyManager {
           roughness: 0.3, metalness: 0.45, flatShading: true,
         });
         const mesh = new THREE.Mesh(this._pylonGeo, mat);
-        mesh.castShadow = true;
+        mesh.castShadow = false;
         mesh.receiveShadow = false;
         this.scene.add(mesh);
         p = { active: false, mesh, hp, maxHp: hp, angle, radius };
@@ -1914,7 +1916,7 @@ export class EnemyManager {
 
     group.traverse((obj) => {
       const mesh = obj as THREE.Mesh;
-      if (mesh.isMesh) { mesh.castShadow = true; mesh.receiveShadow = false; }
+      if (mesh.isMesh) { mesh.castShadow = false; mesh.receiveShadow = false; }
     });
 
     // Visible energy barrier for armored enemies; weakpoint shots punch straight through it.

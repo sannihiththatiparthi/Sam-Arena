@@ -166,7 +166,6 @@ export class WeaponSystem {
 
   private group: THREE.Group;
   private keyLight: THREE.PointLight;
-  private rimLight: THREE.PointLight;
   private muzzleLight: THREE.PointLight;
   private muzzleMesh: THREE.Mesh;
   private muzzleGeo: THREE.PlaneGeometry;
@@ -197,20 +196,19 @@ export class WeaponSystem {
     };
 
     this.group = new THREE.Group();
-    this.group.position.set(0.25, -0.232, -0.46);
+    // Anchored toward the bottom-right screen edge so the viewmodel frames the action
+    // instead of sitting under the crosshair. Muzzle/tracer math reads world matrices.
+    this.group.position.set(0.365, -0.27, -0.46);
     this.group.scale.setScalar(0.88);
     camera.add(this.group);
     scene.add(camera); // camera must be in scene for its children to render
 
-    // Camera-space rig lights so the weapon always reads cleanly, even in fog-heavy acts.
-    const keyLight = new THREE.PointLight(0xfff0d6, 1.35, 3.2, 2);
+    // One camera-space key light keeps the weapon readable in fog-heavy acts; the
+    // muzzle flash light only joins the shader while firing (toggled visible).
+    const keyLight = new THREE.PointLight(0xfff0d6, 1.45, 3.2, 2);
     keyLight.position.set(0.45, 0.38, 0.35);
     this.group.add(keyLight);
     this.keyLight = keyLight;
-    const rimLight = new THREE.PointLight(0x9fdcff, 0.85, 2.6, 2);
-    rimLight.position.set(-0.4, 0.12, -0.5);
-    this.group.add(rimLight);
-    this.rimLight = rimLight;
 
     this.muzzleGeo = new THREE.PlaneGeometry(0.2, 0.2);
     const flashMat = new THREE.MeshBasicMaterial({
@@ -230,6 +228,7 @@ export class WeaponSystem {
 
     this.muzzleLight = new THREE.PointLight(0xffcc66, 0, 8);
     this.muzzleLight.position.set(0, 0, -0.7);
+    this.muzzleLight.visible = false;
     this.group.add(this.muzzleLight);
 
     this.rig = this.buildModel('rifle');
@@ -270,7 +269,7 @@ export class WeaponSystem {
   }
 
   private clearModel(): void {
-    const keep = new Set<THREE.Object3D>([this.muzzleMesh, this.muzzleLight, this.keyLight, this.rimLight]);
+    const keep = new Set<THREE.Object3D>([this.muzzleMesh, this.muzzleLight, this.keyLight]);
     const toRemove = this.group.children.filter((c) => !keep.has(c));
     for (const c of toRemove) {
       this.group.remove(c);
@@ -663,6 +662,7 @@ export class WeaponSystem {
     this.muzzleMesh.scale.setScalar(baseScale * (alt ? 1.25 : 1) * (0.85 + Math.random() * 0.35));
     if (def.id === 'shotgun') this.muzzleMesh.scale.x *= 1.45;
     this.muzzleLight.color.setHex(def.color);
+    this.muzzleLight.visible = true;
     this.muzzleLight.intensity = def.id === 'cannon' ? 6 : def.id === 'shotgun' || def.id === 'rail' ? 4 : 2.5;
 
     this.audio.playShot(def.id, alt);
@@ -736,10 +736,12 @@ export class WeaponSystem {
       // Normalise against this weapon's own flash duration so short flashes stay punchy.
       const t = clamp((this.muzzleTimer / this.muzzleFlashDur) * 1.5, 0, 1);
       (this.muzzleMesh.material as THREE.MeshBasicMaterial).opacity = 0.96 * t;
+      this.muzzleLight.visible = true;
       this.muzzleLight.intensity = (this.current === 'cannon' ? 6 : this.current === 'shotgun' || this.current === 'rail' ? 4 : 2.5) * t;
       if (this.muzzleTimer <= 0) {
         this.muzzleMesh.visible = false;
         this.muzzleLight.intensity = 0;
+        this.muzzleLight.visible = false;
       }
     }
 
@@ -777,8 +779,8 @@ export class WeaponSystem {
     const rec = this.recoil;
 
     this.group.position.set(
-      0.25 + bobX - s * 0.08 - r * 0.035 + this.switchKick * 0.02,
-      -0.232 + bobY - this.switchKick * 0.16 - s * 0.105 - r * 0.075,
+      0.365 + bobX - s * 0.08 - r * 0.035 + this.switchKick * 0.02,
+      -0.27 + bobY - this.switchKick * 0.16 - s * 0.105 - r * 0.075,
       -0.46 + rec * 0.12 - r * 0.02 + s * 0.035,
     );
     this.group.rotation.set(
@@ -820,9 +822,7 @@ export class WeaponSystem {
       const base = (m.userData.baseEmissive as number | undefined) ?? 1.5;
       m.emissiveIntensity = base * boost * dim * breathe + this.boltBack * 0.6;
     }
-    this.rimLight.color.setHex(def.color);
-    this.rimLight.intensity = this.current === 'cannon' || this.current === 'rail' ? 1.0 : 0.8;
-    this.keyLight.intensity = 1.25 + this.boltBack * 0.6;
+    this.keyLight.intensity = 1.45 + this.boltBack * 0.6;
   }
 
   reset(): void {
@@ -850,6 +850,7 @@ export class WeaponSystem {
     this.muzzleTimer = 0;
     this.muzzleMesh.visible = false;
     this.muzzleLight.intensity = 0;
+    this.muzzleLight.visible = false;
   }
 
   getMuzzleWorldPosition(out: THREE.Vector3): THREE.Vector3 {

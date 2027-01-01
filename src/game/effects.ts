@@ -75,8 +75,8 @@ export class Effects {
   private screenShake = 0;
   private hurtVignette = 0;
 
-  // Reusable light pool for explosions
-  private explosionLights: { light: THREE.PointLight; life: number; maxLife: number }[] = [];
+  // Fixed light pool for explosions (hidden while idle so it costs no shader light slot).
+  private readonly explosionLights: { light: THREE.PointLight; life: number; maxLife: number }[] = [];
   // Pooled scorch decals + expanding shockwave rings for rocket/blast craters.
   private readonly decals: ScorchDecal[] = [];
   private readonly shocks: Shockwave[] = [];
@@ -184,6 +184,13 @@ export class Effects {
       scene.add(mesh);
       this.shocks.push({ active: false, mesh, mat, life: 0, maxLife: 0.32, from: 0.5, to: 4 });
     }
+
+    // One pooled explosion flash light, reused by every blast so concurrent rockets
+    // can never grow the scene's light count over a run.
+    const blastLight = new THREE.PointLight(0xffaa55, 0, 18);
+    blastLight.visible = false;
+    scene.add(blastLight);
+    this.explosionLights.push({ light: blastLight, life: 0, maxLife: 0.22 });
   }
 
   reset(): void {
@@ -212,7 +219,7 @@ export class Effects {
     if (this.particleMesh.instanceColor) this.particleMesh.instanceColor.needsUpdate = true;
     if (this.tracerMesh.instanceColor) this.tracerMesh.instanceColor.needsUpdate = true;
 
-    for (const l of this.explosionLights) { l.life = 0; l.light.intensity = 0; }
+    for (const l of this.explosionLights) { l.life = 0; l.light.intensity = 0; l.light.visible = false; }
     this.screenShake = 0;
     this.hurtVignette = 0;
     this.particleCursor = 0;
@@ -335,8 +342,9 @@ export class Effects {
       yBias: 0.8,
     });
 
-    // Light flash
-    let lightEntry = this.explosionLights.find((l) => l.life <= 0);
+    // Light flash: reuse the most-expired pooled light (newest blast wins).
+    let lightEntry = this.explosionLights[0];
+    for (const l of this.explosionLights) if (l.life < lightEntry.life) lightEntry = l;
     if (!lightEntry) {
       const light = new THREE.PointLight(0xffaa55, 0, 18);
       this.scene.add(light);
@@ -347,6 +355,7 @@ export class Effects {
     lightEntry.light.position.y = Math.max(groundY + 1, pos.y);
     lightEntry.light.intensity = 10;
     lightEntry.light.color.setHex(0xffaa55);
+    lightEntry.light.visible = true;
     lightEntry.life = 0.22;
     lightEntry.maxLife = 0.22;
 
@@ -578,7 +587,7 @@ export class Effects {
       l.life -= dt;
       const k = clamp(l.life / l.maxLife, 0, 1);
       l.light.intensity = 10 * k * k;
-      if (l.life <= 0) l.light.intensity = 0;
+      if (l.life <= 0) { l.light.intensity = 0; l.light.visible = false; }
     }
 
     for (const d of this.decals) {
@@ -615,10 +624,16 @@ export class Effects {
 
   applyCameraShake(targetFov: number, dt: number): void {
     // Frame-rate independent FOV easing (sprint kick eases out on trigger cancel).
+    // Only touch the projection matrix on frames where the FOV actually changes.
     const current = this.camera.fov;
-    const next = current + (targetFov - current) * (1 - Math.exp(-dt * 8));
-    this.camera.fov = Math.abs(targetFov - next) < 0.005 ? targetFov : next;
-    this.camera.updateProjectionMatrix();
+    if (current !== targetFov) {
+      const next = current + (targetFov - current) * (1 - Math.exp(-dt * 8));
+      const fov = Math.abs(targetFov - next) < 0.005 ? targetFov : next;
+      if (fov !== current) {
+        this.camera.fov = fov;
+        this.camera.updateProjectionMatrix();
+      }
+    }
 
     // Shake
     if (this.screenShake > 0.001) {
